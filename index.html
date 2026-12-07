@@ -4965,25 +4965,85 @@
         if (!res || !res.changed) return { weekly: nd, changed: false };
         return { weekly: res.weekly, syllabus: res.syllabus, changed: true };
       };
+      // 振替（曜日課の切り替え）・リセットで、その日のコマをどう扱うか。
+      // 時間割が変わるコマだけを新しい曜日の内容にし、変わらないコマや自分で入れた予定はそのまま残す。
+      //  - 行事・日記：さわらない
+      //  - 授業コマ（1〜6限）：教科が変わらない → そのまま。変わる → 新しい曜日の教科にする（単元の連番は入れ直しの起点に残す）
+      //  - 朝・昼休・放課後：自分で入れた予定があれば残す。時間割を写しただけ・空なら新しい曜日の内容にする
+      const ROUTINE_FIXED_ROWS = ['event', 'diary'];
+      const sameTimetableCell = (a, b) => (a?.subject || '').trim() === (b?.subject || '').trim() && (a?.memo || '').trim() === (b?.memo || '').trim();
+      const hasCellContent = (c) => !!(c && !c.useTemplate && ((c.subject || '').trim() || (c.memo || '').trim() || c.handwriting || (c.events || []).some(e => (e.subject || '').trim() || (e.memo || '').trim())));
+      const rebuildDayForRoutine = (target, di, fromIdx, toIdx, nd) => {
+        const tmpl = getTemplateFor(target);
+        const keepAuto = hasAutoSyllabus();
+        // toIdx が本来の曜日なら、時間割どおりのコマは週案から外して基本時間割をそのまま見せる
+        const writeTo = (k, t) => { if (toIdx === di) delete nd[k]; else nd[k] = { ...(t || {}), useTemplate: false }; };
+        ROWS.forEach(r => {
+          if (ROUTINE_FIXED_ROWS.includes(r.id)) return;
+          const k = `${target}-${r.id}`;
+          const cur = nd[k];
+          const fromT = tmpl[`${fromIdx}-${r.id}`], toT = tmpl[`${toIdx}-${r.id}`];
+          const isPlainCopy = !hasCellContent(cur) || (sameTimetableCell(cur, fromT) && !cur.handwriting && !(cur.events || []).length);
+          if (PERIOD_IDS.includes(r.id)) {
+            if ((fromT?.subject || '').trim() === (toT?.subject || '').trim()) {
+              // 教科が変わらないコマは、入っている内容をそのまま残す（写しただけのコマは新しい曜日にそろえる）
+              if (isPlainCopy) writeTo(k, toT);
+              return;
+            }
+            if (keepAuto && isAutoLessonCell(cur)) return;
+            writeTo(k, toT);
+            return;
+          }
+          if (!isPlainCopy) return;
+          writeTo(k, toT);
+        });
+        return nd;
+      };
+      const dayIdxOf = (ds) => { const [y, m, d] = ds.split('-').map(Number); return (new Date(y, m - 1, d).getDay() + 6) % 7; };
+      // 振替・リセットのあとの日課の設定。休暇や、テストなど自分で選んだ日課の種類は残す
+      const routineDaySetting = (target, di, toIdx) => {
+        const cur = weeklySettings[target];
+        const tgtSettings = getTemplateSettingsFor(target);
+        const fromIdx = getRoutineDayIdx(target, di);
+        const fromDefault = (tgtSettings[fromIdx] || DEFAULT_TEMPLATE_SETTINGS[fromIdx]);
+        const toDefault = (tgtSettings[toIdx] || DEFAULT_TEMPLATE_SETTINGS[toIdx]);
+        const rest = { ...weeklySettings }; delete rest[target];
+        const shown = getDaySetting(target, di);
+        const autoType = getDaySetting(target, di, rest).type; // 週案で何も選ばなかったときの日課（行事・休業からの推定を含む）
+        let chosenType = shown.type !== fromDefault.type ? shown.type : null;
+        // 本来の曜日に戻すとき、推定どおりの種類なら固定しない（あとで行事を直したときに追いかけられるように）
+        if (toIdx === di && chosenType === autoType) chosenType = null;
+        const next = { ...toDefault };
+        if (chosenType) next.type = chosenType;
+        else if (toIdx === di) next.type = autoType;
+        if (cur?.leaves?.length) next.leaves = cur.leaves;
+        if (toIdx !== di) next.routine = toIdx;
+        // 本来の曜日に戻して、自分で選んだものが何もなければ設定ごと外す（行事からの推定に戻す）
+        if (toIdx === di && !chosenType && !next.leaves) return null;
+        return next;
+      };
       const handleCopyDay = (target,source) => {
         if(source==='') return;
         const sIdx=parseInt(source);
-        const tgtSettings=getTemplateSettingsFor(target); const tgtTemplate=getTemplateFor(target);
-        const ns={...weeklySettings,[target]:{...(tgtSettings[sIdx]||DEFAULT_TEMPLATE_SETTINGS[sIdx]),routine:sIdx}};
-        let nd={...weeklyData};
-        const keepAuto = hasAutoSyllabus();
-        ROWS.forEach(r=>{ const k=`${target}-${r.id}`; if(keepAuto && PERIOD_IDS.includes(r.id) && isAutoLessonCell(nd[k])) return; nd[k]={...(tgtTemplate[`${sIdx}-${r.id}`]||{}),useTemplate:false}; });
+        const di = dayIdxOf(target);
+        const fromIdx = getRoutineDayIdx(target, di);
+        const ns = { ...weeklySettings };
+        const nextSet = routineDaySetting(target, di, sIdx);
+        if (nextSet) ns[target] = nextSet; else delete ns[target];
+        let nd = rebuildDayForRoutine(target, di, fromIdx, sIdx, { ...weeklyData });
         const res = refillAfterRoutineChange(target, nd, ns);
         nd = res.weekly;
         if (res.syllabus) saveSyllabus(res.syllabus);
         saveAll(baseTemplate,templateSettings,nd,ns);
-        showToast(`${DAYS[sIdx]}曜日課に振り替えました${res.changed ? '（単元の続きを入れ直しました）' : ''}`);
+        showToast(`${DAYS[sIdx]}曜日課に${sIdx === di ? '戻しました' : '振り替えました'}${res.changed ? '（単元の続きを入れ直しました）' : ''}`);
       };
       const handleRevertDay = (target) => {
-        let nd = {...weeklyData}; const ns = {...weeklySettings};
-        delete ns[target];
-        const keepAuto = hasAutoSyllabus();
-        ROWS.forEach(r => { const k = `${target}-${r.id}`; if (keepAuto && PERIOD_IDS.includes(r.id) && isAutoLessonCell(nd[k])) return; delete nd[k]; });
+        const di = dayIdxOf(target);
+        const fromIdx = getRoutineDayIdx(target, di);
+        const ns = { ...weeklySettings };
+        const nextSet = routineDaySetting(target, di, di);
+        if (nextSet) ns[target] = nextSet; else delete ns[target];
+        let nd = rebuildDayForRoutine(target, di, fromIdx, di, { ...weeklyData });
         const res = refillAfterRoutineChange(target, nd, ns);
         nd = res.weekly;
         if (res.syllabus) saveSyllabus(res.syllabus);
@@ -6394,6 +6454,15 @@
                                 <div className={`${mobileDayOnly ? (mobileDayCount === 1 ? 'text-xs rounded-lg px-2 py-1 mt-0.5' : 'text-[10px] rounded-md px-1 py-0.5 mt-0.5') : 'text-[7px] rounded px-0.5 py-px'} font-black border ${style.color} bg-white`}>
                                   <select value={setting.type} onChange={(e) => handleSettingChange(ds,i,{...setting,type:e.target.value})} className="bg-transparent font-black w-full text-center outline-none appearance-none cursor-pointer">
                                     {Object.values(SCHEDULE_TYPES).map(t => <option key={t.id} value={t.id}>{t.label}</option>)}
+                                  </select>
+                                </div>
+                              )}
+                              {activeTab==='weekly' && isMobile && (
+                                <div className={`${mobileDayOnly ? (mobileDayCount === 1 ? 'text-xs rounded-lg px-2 py-1 mt-0.5' : 'text-[10px] rounded-md px-1 py-0.5 mt-0.5') : 'text-[7px] rounded px-0.5 py-px mt-px'} font-bold border ${setting.routine !== undefined ? 'border-indigo-300 text-indigo-700 bg-indigo-50' : 'border-slate-200 text-slate-500 bg-white'}`}>
+                                  <select value="" aria-label="曜日課を選ぶ" onChange={(e) => { const v=e.target.value; if(v==='revert') handleRevertDay(ds); else if(v!=='') handleCopyDay(ds,v); }} className="bg-transparent font-bold w-full text-center outline-none appearance-none cursor-pointer">
+                                    <option value="" disabled>{DAYS[setting.routine !== undefined ? setting.routine : i]}曜日課</option>
+                                    {setting.routine !== undefined && <option value="revert">リセット</option>}
+                                    {DAYS.map((dn,di) => <option key={di} value={di}>{dn}曜日課</option>)}
                                   </select>
                                 </div>
                               )}
