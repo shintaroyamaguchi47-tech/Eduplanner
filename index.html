@@ -324,7 +324,7 @@
       special: { event:null, morning:{start:'08:15',end:'08:20'}, p1:{start:'08:30',end:'09:15'}, p2:{start:'09:25',end:'10:10'}, p3:{start:'10:20',end:'11:05'}, p4:{start:'11:15',end:'12:00'}, lunch:{start:'12:00',end:'13:05'}, p5:{start:'13:05',end:'13:50'}, p6:{start:'14:00',end:'14:45'}, afterschool:{start:'15:10',end:''} },
       // テスト日課：どのコマがテストかは日によって違う（1〜3限テストで下校、1〜2限テスト＋3・4限授業、1〜5限テストなど）ので、
       // 時刻だけを決めておき、各コマの中身は週案で入れる。6限はない
-      test: { event:null, morning:{start:'08:15',end:'08:25'}, p1:{start:'08:30',end:'09:20'}, p2:{start:'09:35',end:'10:35'}, p3:{start:'10:40',end:'11:30'}, p4:{start:'11:45',end:'12:35'}, lunch:{start:'12:35',end:'13:35'}, p5:{start:'13:35',end:'14:25'}, p6:null, afterschool:{start:'14:40',end:''} },
+      test: { event:null, morning:{start:'08:15',end:'08:30'}, p1:{start:'08:30',end:'09:20'}, p2:{start:'09:35',end:'10:35'}, p3:{start:'10:40',end:'11:30'}, p4:{start:'11:45',end:'12:35'}, lunch:{start:'12:35',end:'13:35'}, p5:{start:'13:35',end:'14:25'}, p6:null, afterschool:{start:'14:40',end:''} },
       morning_only: { event:null, morning:{start:'08:15',end:'08:30'}, p1:{start:'08:40',end:'09:30'}, p2:{start:'09:40',end:'10:30'}, p3:{start:'10:40',end:'11:30'}, p4:{start:'11:40',end:'12:30'}, lunch:null, p5:null, p6:null, afterschool:{start:'12:30',end:''} },
       assembly: { event:null, morning:{start:'08:20',end:'08:50'}, p1:{start:'09:00',end:'09:45'}, p2:{start:'09:55',end:'10:40'}, p3:{start:'10:50',end:'11:35'}, p4:{start:'11:45',end:'12:30'}, lunch:{start:'12:30',end:'13:35'}, p5:{start:'13:35',end:'14:25'}, p6:{start:'14:35',end:'15:25'}, afterschool:{start:'16:00',end:''} },
       work: { event:null, morning:null, p1:null, p2:null, p3:null, p4:null, lunch:null, p5:null, p6:null, afterschool:null },
@@ -3700,7 +3700,7 @@
           if (isNoClassType(getDaySetting(ds, di).type)) continue;
           const tmpl = getTemplateFor(ds);
           for (const pid of ['p1','p2','p3','p4','p5','p6']) {
-            if ((tmpl[`${di}-${pid}`]?.subject || '').trim() !== target) continue;
+            if ((tmpl[`${getRoutineDayIdx(ds, di)}-${pid}`]?.subject || '').trim() !== target) continue;
             const ov = weeklyData[`${ds}-${pid}`];
             if (ov && !ov.useTemplate && !samePat.test((ov.subject || '').split('\n')[0].trim())) continue;
             count++;
@@ -4101,8 +4101,8 @@
 
       const isYearlyHoliday = (ds, yData) => isHolidayEventText(getYearlyEventText(yData, ds));
 
-      const getDaySetting = (ds, di) => {
-        if (weeklySettings[ds]) return weeklySettings[ds];
+      const getDaySetting = (ds, di, ws = weeklySettings) => {
+        if (ws[ds]) return ws[ds];
         const vac = getVacationDaySetting(ds, di, vacations);
         if (vac) return vac;
         const [y,m,d] = ds.split('-').map(Number);
@@ -4112,6 +4112,11 @@
         if (inferred) return inferred;
         const daySettings = activeTab === 'template' ? activeTemplateSettings : getTemplateSettingsFor(ds);
         return daySettings[di] || DEFAULT_TEMPLATE_SETTINGS[di];
+      };
+      // 振替（「火曜日課」など）をした日は、その曜日の基本時間割でコマを考える
+      const getRoutineDayIdx = (ds, di, ws = weeklySettings) => {
+        const r = ws[ds]?.routine;
+        return Number.isInteger(r) && r >= 0 && r < 7 ? r : di;
       };
       const syncEventToYearly = (dateStr, nextSubject) => {
         if (!dateStr) return;
@@ -4541,9 +4546,10 @@
             // 起点のコマと、同じ日のそれより前の時限は対象外
             if (dstr === fromDateStr && periodIds.indexOf(p) <= fromPIdx) continue;
             const existing = weekly[`${dstr}-${p}`];
-            const tmpl = getTemplateFor(dstr)[`${dayIdx}-${p}`];
+            const tmpl = getTemplateFor(dstr)[`${getRoutineDayIdx(dstr, dayIdx)}-${p}`];
             const tmplMatches = tmpl?.subject?.trim() === expectedTmpl;
-            const isEmptyCell = !existing || existing.useTemplate || !existing.subject || existing.subject.trim() === '';
+            // 振替で時間割の教科名（例「22社会」）を写しただけのコマも空きとみなす
+            const isEmptyCell = !existing || existing.useTemplate || !existing.subject || existing.subject.trim() === '' || existing.subject.trim() === expectedTmpl;
             const existingIsAutoFill = !!existing?.subject?.match(autoFillPat);
             if ((tmplMatches && isEmptyCell) || existingIsAutoFill) slots.push({ dstr, p, setting });
           }
@@ -4753,12 +4759,15 @@
       // 範囲内で「教科（単元 h/H）」の形のまま残っている自動入力済みのコマは、いったん消してから
       // 今の基本時間割で入れ直す。後期に時間割が変わっても前期の授業が残らないようにするため。
       // 単元テスト・自習・延長・手入力のコマはそのまま残す。
-      const autoFillRange = (rangeStart, endDate) => {
+      // opts.weekly / opts.settings：まだ保存していない週案・日課を元に入れ直すとき（振替の直後など）に渡す。
+      // opts.silent：保存もメッセージもせず、結果（weekly・syllabus・入れたコマ数）を返す
+      const autoFillRange = (rangeStart, endDate, opts = {}) => {
         const periodIds = ['p1','p2','p3','p4','p5','p6'];
         const esc = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const startStr = formatDate(rangeStart);
         const endStr = formatDate(endDate);
-        const nd = {...weeklyData};
+        const ws = opts.settings || weeklySettings;
+        const nd = {...(opts.weekly || weeklyData)};
         let up = syllabusData.map(s => ({...s, classProgress: {...(s.classProgress||{})}}));
 
         // 教科×クラスごとの自動入力パターン
@@ -4792,7 +4801,7 @@
         if (!templateEntries.length) templateEntries.push(getTemplateEntry(baseTemplate, null, {}));
         const subjOf = (c) => (c?.subject || '').trim();
         const isStaleTimetableCopy = (ds, pid, cell) => {
-          if (weeklySettings[ds]?.routine !== undefined) return false;
+          if (ws[ds]?.routine !== undefined) return false;
           const subj = subjOf(cell);
           if (!subj || subj.includes('\n')) return false;
           const [y, m, d] = ds.split('-').map(Number);
@@ -4829,6 +4838,12 @@
             if (!prev || sk < prev.sk) firstCleared[hit.t.key] = { sk, ui: hit.ui, h: hit.h };
             delete nd[key];
             cleared++;
+            // 振替した日は、振替先の曜日の時間割を写したコマに戻しておく（入れ直せなかったときもその曜日の教科が残る）
+            if (ws[ds]?.routine !== undefined) {
+              const [y, m, d] = ds.split('-').map(Number);
+              const ri = getRoutineDayIdx(ds, (new Date(y, m - 1, d).getDay() + 6) % 7, ws);
+              nd[key] = { ...(getTemplateFor(ds)[`${ri}-${pid}`] || {}), useTemplate: false };
+            }
           }
         }
 
@@ -4852,16 +4867,18 @@
         for (const cd = new Date(rangeStart); cd < endDate; cd.setDate(cd.getDate() + 1)) {
           const ds = formatDate(cd);
           const i = (cd.getDay() + 6) % 7;
-          const setting = getDaySetting(ds, i);
+          const setting = getDaySetting(ds, i, ws);
           if (isNoClassType(setting.type)) continue;
+          const ri = getRoutineDayIdx(ds, i, ws);
 
           for (const pid of periodIds) {
             const wk = `${ds}-${pid}`;
             const ov = nd[wk];
-            if (ov && !ov.useTemplate) continue;
-
-            const tmpl = getTemplateFor(ds)[`${i}-${pid}`];
+            const tmpl = getTemplateFor(ds)[`${ri}-${pid}`];
             if (!tmpl || !tmpl.subject || !tmpl.subject.trim()) continue;
+            // 振替で時間割の教科名を写しただけのコマは、単元の続きを入れてよい
+            const isRoutineCopy = ri !== i && ov && (ov.subject || '').trim() === tmpl.subject.trim();
+            if (ov && !ov.useTemplate && !isRoutineCopy) continue;
             const match = findSyllabusMatch(tmpl.subject.trim(), up);
             if (!match) continue;
             const s = up[match.idx];
@@ -4895,9 +4912,10 @@
           if (end) leftover += clearAutoCellsAfterEnd(nd, s, t.cls, end.ds, end.pid);
         }
 
+        if (opts.silent) return { weekly: nd, syllabus: up, filled, changed: filled > 0 || cleared > 0 || leftover > 0 };
         if (filled === 0 && cleared === 0 && leftover === 0) { showToast('自動入力できる授業がありません'); return; }
         saveSyllabus(up);
-        saveAll(baseTemplate, templateSettings, nd, weeklySettings);
+        saveAll(baseTemplate, templateSettings, nd, ws);
         const removed = cleared - filled;
         const notes = [removed > 0 ? `時間割にない古いコマ${removed}件を削除` : '', leftover > 0 ? `全単元の後ろに残っていたコマ${leftover}件を削除` : ''].filter(Boolean);
         showToast(`📚 ${filled}コマ自動入力しました${notes.length ? `（${notes.join('、')}）` : ''}`);
@@ -4921,12 +4939,56 @@
         autoFillRange(new Date(currentWeekStart), endDate);
       };
 
-      const handleCopyDay = (target,source) => { if(source==='') return; const sIdx=parseInt(source); const tgtSettings=getTemplateSettingsFor(target); const tgtTemplate=getTemplateFor(target); const ns={...weeklySettings,[target]:{...(tgtSettings[sIdx]||DEFAULT_TEMPLATE_SETTINGS[sIdx]),routine:sIdx}}; const nd={...weeklyData}; ROWS.forEach(r=>{ nd[`${target}-${r.id}`]={...(tgtTemplate[`${sIdx}-${r.id}`]||{}),useTemplate:false}; }); setWeeklySettings(ns); setWeeklyData(nd); saveAll(baseTemplate,templateSettings,nd,ns); };
+      // 振替・リセットのあと、その日から先の単元の連番を振替後の時間割で入れ直す。
+      // 入れ直すのは、その週の終わりか、すでに連番が入っている最後の日までのどちらか遅いほうまで
+      const AUTO_LESSON_PAT = /（.+ \d+\/\d+）$/;
+      const hasAutoSyllabus = () => syllabusData.some(s => s.type === 'auto' && s.units?.length);
+      // 単元の連番が入ったコマ（入れ直すときの起点になるので、振替・リセットの時点では消さずに残す）
+      const isAutoLessonCell = (cell) => AUTO_LESSON_PAT.test((cell?.subject || '').trim());
+      const refillAfterRoutineChange = (target, nd, ns) => {
+        if (!hasAutoSyllabus()) return { weekly: nd, changed: false };
+        const [y, m, d] = target.split('-').map(Number);
+        const start = new Date(y, m - 1, d);
+        const end = new Date(start); end.setDate(end.getDate() + (7 - ((start.getDay() + 6) % 7)));
+        let lastAuto = '';
+        Object.keys(nd).forEach(k => {
+          if (!/^\d{4}-\d{2}-\d{2}-p[1-6]$/.test(k)) return;
+          const ds = k.slice(0, 10);
+          if (ds > lastAuto && isAutoLessonCell(nd[k])) lastAuto = ds;
+        });
+        if (lastAuto) {
+          const [ly, lm, ld] = lastAuto.split('-').map(Number);
+          const le = new Date(ly, lm - 1, ld + 1);
+          if (le > end) end.setTime(le.getTime());
+        }
+        const res = autoFillRange(start, end, { weekly: nd, settings: ns, silent: true });
+        if (!res || !res.changed) return { weekly: nd, changed: false };
+        return { weekly: res.weekly, syllabus: res.syllabus, changed: true };
+      };
+      const handleCopyDay = (target,source) => {
+        if(source==='') return;
+        const sIdx=parseInt(source);
+        const tgtSettings=getTemplateSettingsFor(target); const tgtTemplate=getTemplateFor(target);
+        const ns={...weeklySettings,[target]:{...(tgtSettings[sIdx]||DEFAULT_TEMPLATE_SETTINGS[sIdx]),routine:sIdx}};
+        let nd={...weeklyData};
+        const keepAuto = hasAutoSyllabus();
+        ROWS.forEach(r=>{ const k=`${target}-${r.id}`; if(keepAuto && PERIOD_IDS.includes(r.id) && isAutoLessonCell(nd[k])) return; nd[k]={...(tgtTemplate[`${sIdx}-${r.id}`]||{}),useTemplate:false}; });
+        const res = refillAfterRoutineChange(target, nd, ns);
+        nd = res.weekly;
+        if (res.syllabus) saveSyllabus(res.syllabus);
+        saveAll(baseTemplate,templateSettings,nd,ns);
+        showToast(`${DAYS[sIdx]}曜日課に振り替えました${res.changed ? '（単元の続きを入れ直しました）' : ''}`);
+      };
       const handleRevertDay = (target) => {
-        const nd = {...weeklyData}; const ns = {...weeklySettings};
+        let nd = {...weeklyData}; const ns = {...weeklySettings};
         delete ns[target];
-        ROWS.forEach(r => { delete nd[`${target}-${r.id}`]; });
-        setWeeklyData(nd); setWeeklySettings(ns); saveAll(baseTemplate, templateSettings, nd, ns); showToast('振替をリセットしました');
+        const keepAuto = hasAutoSyllabus();
+        ROWS.forEach(r => { const k = `${target}-${r.id}`; if (keepAuto && PERIOD_IDS.includes(r.id) && isAutoLessonCell(nd[k])) return; delete nd[k]; });
+        const res = refillAfterRoutineChange(target, nd, ns);
+        nd = res.weekly;
+        if (res.syllabus) saveSyllabus(res.syllabus);
+        saveAll(baseTemplate, templateSettings, nd, ns);
+        showToast(`振替をリセットしました${res.changed ? '（単元の続きを入れ直しました）' : ''}`);
       };
 
       const openViewModal = (data, ds, row, di, day, isH) => {
