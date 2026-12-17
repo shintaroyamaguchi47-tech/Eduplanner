@@ -598,9 +598,9 @@
       );
     };
 
-    // 行事テキストから休日判定。「休業前」「休業(日)明け」は授業日・出勤日なので除外
+    // 行事テキストから休日判定。「休業(日)前」「休業(日)明け」は授業日・出勤日なので除外
     const isHolidayEventText = (text) => (text || '').split('\n').some(line =>
-      /休業|休校|振替休|代休|休日|お休み/.test(line) && !/休業前|休業日?明け/.test(line)
+      /休業|休校|振替休|代休|休日|お休み/.test(line) && !/休業日?前|休業日?明け/.test(line)
     );
     const getEventImpact = (text = '') => {
       const s = text.trim();
@@ -5130,8 +5130,9 @@
         setWeeklyReportError(''); setWeeklyReport(null); setWeeklyReportBusy(true);
         try {
           const r = await readWeeklyReportPdf(file, formatDate(getJSTDate()));
-          if (!r.days.some(d => d.hasTimetable)) throw new Error(r.warnings[0] || 'このPDFからは時間割欄を読み取れませんでした（文字の入っていない画像だけのPDFは読めません）');
-          setWeeklyReport({ fileName: file.name, warnings: r.warnings, days: r.days.map(d => ({ ...d, checked: d.hasTimetable })) });
+          if (!r.days.some(d => d.hasTimetable) && !r.events.length) throw new Error(r.warnings[0] || 'このPDFからは時間割欄を読み取れませんでした（文字の入っていない画像だけのPDFは読めません）');
+          // 行事は自分に関係するものだけを選んでもらうので、最初はどれも選ばない
+          setWeeklyReport({ fileName: file.name, warnings: r.warnings, days: r.days.map(d => ({ ...d, checked: d.hasTimetable })), events: r.events.map(e => ({ ...e, checked: false })) });
         } catch (err) {
           setWeeklyReportError(err?.message || 'PDFを読み取れませんでした');
         } finally {
@@ -5158,9 +5159,32 @@
         const top = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
         return top ? Number(top[0]) : dayIdxOf(day.date);
       };
+      // 年間予定（週案の行事欄）にもう同じ行がある行事
+      const isEventRegistered = (date, text) => getMergedYearlyEventText(date).split('\n').map(x => x.trim()).includes((text || '').trim());
+      const weeklyReportPickedEvents = () => (weeklyReport?.events || []).filter(e => e.checked && e.text.trim() && !isEventRegistered(e.date, e.text));
       const applyWeeklyReport = () => {
         const sel = (weeklyReport?.days || []).filter(d => d.checked && d.hasTimetable);
-        if (!sel.length) return;
+        const evs = weeklyReportPickedEvents();
+        if (!sel.length && !evs.length) return;
+        // 行事は年間予定に足す（週案の行事欄・月間カレンダーにも出る）。予定取込と同じ入れ方
+        if (evs.length) {
+          const ny = JSON.parse(JSON.stringify(yearlyData));
+          evs.forEach(ev => {
+            const [y, m, d] = ev.date.split('-').map(Number);
+            const sy = m < 4 ? y - 1 : y;
+            if (!ny[sy]) ny[sy] = {};
+            const key = `${m}-${d}`;
+            const lines = (ny[sy][key] || '').split('\n').map(x => x.trim()).filter(Boolean);
+            if (!lines.includes(ev.text.trim())) lines.push(ev.text.trim());
+            ny[sy][key] = lines.join('\n');
+          });
+          saveExtraData(ny, documents, vacations);
+        }
+        if (!sel.length) {
+          closeWeeklyReport();
+          showToast(`📄 週報の行事を${evs.length}件登録しました`);
+          return;
+        }
         const ns = { ...weeklySettings };
         let nd = { ...weeklyData };
         sel.forEach(day => {
@@ -5191,7 +5215,7 @@
         closeWeeklyReport();
         const [, m1, d1] = sel[0].date.split('-').map(Number);
         setCurrentWeekStart(getMonday(new Date(Number(sel[0].date.slice(0, 4)), m1 - 1, d1)));
-        showToast(`📄 週報の時間割を${sel.length}日分登録しました${res.changed ? '（単元の続きを入れ直しました）' : ''}`);
+        showToast(`📄 週報の時間割を${sel.length}日分${evs.length ? `・行事を${evs.length}件` : ''}登録しました${res.changed ? '（単元の続きを入れ直しました）' : ''}`);
       };
 
       const openViewModal = (data, ds, row, di, day, isH) => {
@@ -7893,7 +7917,7 @@
             <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm z-[100] flex items-center justify-center p-3" onClick={closeWeeklyReport}>
               <div className="bg-white dark:bg-slate-800 rounded-2xl shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden" onClick={(e) => e.stopPropagation()}>
                 <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700 flex justify-between items-center bg-slate-50 dark:bg-slate-900/60 shrink-0">
-                  <span className="font-black text-slate-800 dark:text-slate-100">📄 週報PDFから時間割を登録</span>
+                  <span className="font-black text-slate-800 dark:text-slate-100">📄 週報PDFから時間割・行事を登録</span>
                   <button onClick={closeWeeklyReport} className="text-slate-400 hover:text-slate-600 text-2xl font-black">&times;</button>
                 </div>
                 <div className="p-5 overflow-y-auto space-y-4">
@@ -7959,12 +7983,39 @@
                       </table>
                     </div>
                   )}
+                  {weeklyReport && weeklyReport.events.length > 0 && (
+                    <div>
+                      <div className="flex items-baseline justify-between gap-2 mb-1.5">
+                        <div className="text-sm font-black text-slate-700 dark:text-slate-200">🚩 行事（自分に関係するものを選ぶ・{weeklyReportPickedEvents().length}件）</div>
+                        <span className="text-[10px] font-bold text-slate-400 shrink-0">文字は直してから登録できます</span>
+                      </div>
+                      <div className="space-y-0.5 max-h-64 overflow-y-auto border border-slate-200 dark:border-slate-700 rounded-xl p-2">
+                        {weeklyReport.events.map((ev, ei) => {
+                          const [, mm, dd] = ev.date.split('-').map(Number);
+                          const wd = DAYS[(new Date(`${ev.date}T00:00:00`).getDay() + 6) % 7];
+                          const done = isEventRegistered(ev.date, ev.text);
+                          const prevDate = ei > 0 ? weeklyReport.events[ei - 1].date : null;
+                          const setEv = (patch) => setWeeklyReport(r => ({ ...r, events: r.events.map((x, xi) => xi === ei ? { ...x, ...patch } : x) }));
+                          return (
+                            <label key={ei} className={`flex items-center gap-2 text-xs font-bold px-1 py-0.5 rounded hover:bg-slate-50 dark:hover:bg-slate-700/50 ${done ? 'opacity-50' : 'cursor-pointer'} ${prevDate && prevDate !== ev.date ? 'mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700' : ''}`}>
+                              <input type="checkbox" disabled={done} checked={done || ev.checked} onChange={() => setEv({ checked: !ev.checked })} />
+                              <span className={`font-mono shrink-0 w-[5.5rem] ${prevDate === ev.date ? 'invisible' : 'text-slate-500 dark:text-slate-400'}`}>{mm}/{dd}（{wd}）{ev.next ? '次週' : ''}</span>
+                              <input value={ev.text} disabled={done} onChange={(e) => setEv({ text: e.target.value, checked: true })} onClick={(e) => e.preventDefault()}
+                                className="flex-1 min-w-0 bg-transparent border-b border-transparent focus:border-teal-400 hover:border-slate-200 dark:text-slate-100 outline-none py-0.5" />
+                              {done && <span className="text-[10px] text-slate-400 shrink-0">登録済み</span>}
+                            </label>
+                          );
+                        })}
+                      </div>
+                      <p className="mt-1 text-[10px] font-bold text-slate-400">選んだ行事は年間予定に入り、週案の行事欄・月間カレンダーにも出ます。「休業」「集会」などの言葉から、その日の日課が変わることがあります。</p>
+                    </div>
+                  )}
                   {weeklyReport && (
                     <React.Fragment>
                       <p className="text-[11px] font-bold text-slate-500 dark:text-slate-400">登録すると、チェックした日の授業コマが上の内容に入れ替わります（手で入れた予定や単元テスト・自習のコマは残します）。日の見出しの「週報」から「リセット」でいつでも元の時間割に戻せます。</p>
                       <div className="flex gap-2">
                         <button onClick={closeWeeklyReport} className="flex-1 bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 text-slate-600 dark:text-slate-300 py-2.5 rounded-xl font-black hover:bg-slate-50 dark:hover:bg-slate-600 transition-colors">やめる</button>
-                        <button onClick={applyWeeklyReport} disabled={!weeklyReport.days.some(d => d.checked && d.hasTimetable)} className="flex-1 bg-emerald-600 text-white py-2.5 rounded-xl font-black shadow-md hover:bg-emerald-700 transition-colors disabled:opacity-40">✅ 週案に登録する</button>
+                        <button onClick={applyWeeklyReport} disabled={!weeklyReport.days.some(d => d.checked && d.hasTimetable) && !weeklyReportPickedEvents().length} className="flex-1 bg-emerald-600 text-white py-2.5 rounded-xl font-black shadow-md hover:bg-emerald-700 transition-colors disabled:opacity-40">✅ 週案に登録する</button>
                       </div>
                     </React.Fragment>
                   )}

@@ -37,6 +37,16 @@ const weeklyReportScheduleType = (text) => {
   return null;
 };
 
+// 行事の文字を週案の行事欄の形にする。先頭の時刻（「15：10第4回職員会議」）は「15:10 第4回職員会議」にする
+const weeklyReportEventText = (raw) => {
+  const s = String(raw || '').replace(/\s+/g, ' ').trim();
+  const toHalf = (t) => t.replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0));
+  const m = s.match(/^([0-9０-９]{1,2})[:：]([0-9０-９]{2})\s*(?:[-〜~～ー]\s*([0-9０-９]{1,2})[:：]([0-9０-９]{2}))?\s*(.+)$/);
+  if (!m) return s;
+  const hm = (h, n) => `${toHalf(h).padStart(2, '0')}:${toHalf(n)}`;
+  return `${hm(m[1], m[2])}${m[3] ? `-${hm(m[3], m[4])}` : ''} ${m[5].trim()}`;
+};
+
 const wrMedian = (arr) => { const a = [...arr].sort((p, q) => p - q); return a.length ? a[Math.floor(a.length / 2)] : 0; };
 const wrPad = (n) => String(n).padStart(2, '0');
 
@@ -103,6 +113,13 @@ const parseWeeklyReportPage = (items, opts = {}) => {
   const footer = its.find(it => /^次週/.test(it.s) && it.y > anchors[0].y);
   const bottom = footer ? footer.y - 2 : Infinity;
 
+  // 行事の欄の左端：「日直」の見出しの右（日・曜・日直・「集会日課」などの札より右）。
+  // 見出しがなければ、日の欄の中の長い文字（行事）のいちばん左
+  const noteRight = tableLeft - pitch * 1.5;
+  const dutyHead = its.find(it => it.s === '日直' && it.y < anchors[0].y);
+  const longLeft = Math.min(...its.filter(it => it.y > anchors[0].y - 12 && it.y < bottom && it.cx < noteRight && it.s.length >= 6).map(it => it.x));
+  const eventLeft = dutyHead ? dutyHead.x + dutyHead.w + 3 : (Number.isFinite(longLeft) ? longLeft - 2 : Infinity);
+
   // 3) 日付：見出しの「12月21日」から月を決め、日が戻ったら翌月にする
   const allText = its.map(it => it.s).join(' ');
   const title = allText.match(/(\d{1,2})月(\d{1,2})日/);
@@ -111,6 +128,7 @@ const parseWeeklyReportPage = (items, opts = {}) => {
   if (!month) { warnings.push('週報の見出しから月が読み取れませんでした'); return { days: [], warnings }; }
   const firstDay = title ? Number(title[2]) : anchors[0].day;
   let year = weeklyReportYearFor(month, firstDay, allText, opts.today);
+  const startMonth = month, startYear = year;
   let prevDay = firstDay;
 
   const days = [];
@@ -134,6 +152,12 @@ const parseWeeklyReportPage = (items, opts = {}) => {
 
     const noteText = its.filter(it => inBand(it) && it.cx < tableLeft - pitch * 1.5).sort((p, q) => (p.y - q.y) || (p.x - q.x)).map(it => it.s).join('');
     const hint = noteText.match(/([月火水木金])日課/);
+    // 行事：行事の欄（校内・校外）の文字を1つずつ候補にする。「水日課」は時間割の情報なので除く
+    const events = its
+      .filter(it => inBand(it) && it.x >= eventLeft && it.cx < noteRight && !/^[月火水木金土日]日課$/.test(it.s))
+      .sort((p, q) => (Math.abs(p.y - q.y) < 3 ? p.x - q.x : p.y - q.y))
+      .map(it => weeklyReportEventText(it.str))
+      .filter(Boolean);
     const dt = new Date(year, month - 1, a.day);
     const dayIdx = (dt.getDay() + 6) % 7;
     days.push({
@@ -145,22 +169,41 @@ const parseWeeklyReportPage = (items, opts = {}) => {
       routineHint: hint ? WR_DAYS.indexOf(hint[1]) : null,
       grades,
       hasTimetable: Object.values(grades).some(r => r.some(Boolean)),
+      events,
     });
   });
+
+  // 「次週の予定」：「12/28 （月） 日直を置かない日」の行
+  const nextWeek = [];
+  if (footer) {
+    its.filter(it => it.y > footer.y && /^\d{1,2}\/\d{1,2}$/.test(it.s)).sort((p, q) => p.y - q.y).forEach(dItem => {
+      const [m, d] = dItem.s.split('/').map(Number);
+      if (m < 1 || m > 12 || d < 1 || d > 31) return;
+      const text = its.filter(it => it !== dItem && Math.abs((it.y - it.h / 2) - (dItem.y - dItem.h / 2)) < 4 && it.x > dItem.x + dItem.w && !/^[(（][月火水木金土日][)）]$/.test(it.s))
+        .sort((p, q) => p.x - q.x).map(it => it.str.trim()).join(' ');
+      if (!text.trim()) return;
+      const y = m < startMonth && startMonth - m > 6 ? startYear + 1 : (m > startMonth && m - startMonth > 6 ? startYear - 1 : startYear);
+      nextWeek.push({ date: `${y}-${wrPad(m)}-${wrPad(d)}`, text: weeklyReportEventText(text) });
+    });
+  }
   if (days.some(d => !d.weekdayOk)) warnings.push('日付と曜日が合わない日があります。年度・月を確認してください');
-  return { days, warnings };
+  return { days, nextWeek, warnings };
 };
 
 // 複数ページ（複数週）をまとめる。pages: [{ items, height }]（items は pdf.js の textContent.items）
+// 戻り値の events は行事の候補 [{ date, text, next }]（next: 「次週の予定」の欄から読んだもの）
 const parseWeeklyReportPages = (pages, opts = {}) => {
-  const days = [], warnings = [];
+  const days = [], warnings = [], events = [];
+  const addEvent = (date, text, next) => { if (text && !events.some(e => e.date === date && e.text === text)) events.push({ date, text, next }); };
   pages.forEach((pg, i) => {
     const r = parseWeeklyReportPage(weeklyReportItemsFromTextContent(pg.items, pg.height), opts);
     r.warnings.forEach(w => warnings.push(pages.length > 1 ? `${i + 1}ページ目: ${w}` : w));
-    r.days.forEach(d => { if (!days.some(x => x.date === d.date)) days.push(d); });
+    r.days.forEach(d => { if (!days.some(x => x.date === d.date)) days.push(d); d.events.forEach(t => addEvent(d.date, t, false)); });
+    (r.nextWeek || []).forEach(e => addEvent(e.date, e.text, true));
   });
   days.sort((a, b) => a.date.localeCompare(b.date));
-  return { days, warnings };
+  events.sort((a, b) => a.date.localeCompare(b.date));
+  return { days, events, warnings };
 };
 
 // 「202社会」「22社会」「2-1国語」などの先頭の数字から学年を読む（なければ null）
