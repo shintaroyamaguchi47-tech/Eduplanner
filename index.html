@@ -278,6 +278,7 @@
   <script src="src/calendar.js"></script>
   <script src="src/sanitize.js"></script>
   <script src="src/merge.js"></script>
+  <script src="src/weekly-report.js"></script>
   <script type="text/babel">
     const { useState, useEffect, useRef, useMemo, useCallback, useLayoutEffect } = React;
     const _importDynamic = new Function('modulePath', 'return import(modulePath)');
@@ -349,6 +350,41 @@
     const DEFAULT_TEMPLATE_SETTINGS = { 0:{type:'normal',clean:false}, 1:{type:'normal',clean:true}, 2:{type:'normal',clean:true}, 3:{type:'normal',clean:false}, 4:{type:'normal',clean:true}, 5:{type:'holiday',clean:false}, 6:{type:'holiday',clean:false} };
 
     // 年度判定（getSchoolYearOf）・祝日（getHolidayName）・日付の計算は src/calendar.js にある
+
+    // 週報PDFの読み取りに使う pdf.js。使うときだけ読み込む（公開ビルドでは同じサーバーの /assets/ から配る）
+    const PDFJS_BASE = 'https://unpkg.com/pdfjs-dist@3.11.174/';
+    let pdfJsPromise = null;
+    const loadPdfJs = () => {
+      if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+      if (pdfJsPromise) return pdfJsPromise;
+      pdfJsPromise = new Promise((resolve, reject) => {
+        const sc = document.createElement('script');
+        sc.src = `${PDFJS_BASE}build/pdf.min.js`;
+        sc.onload = () => {
+          const lib = window.pdfjsLib;
+          if (!lib) { pdfJsPromise = null; reject(new Error('PDFを読む部品を読み込めませんでした')); return; }
+          lib.GlobalWorkerOptions.workerSrc = `${PDFJS_BASE}build/pdf.worker.min.js`;
+          resolve(lib);
+        };
+        sc.onerror = () => { pdfJsPromise = null; sc.remove(); reject(new Error('PDFを読む部品を読み込めませんでした。ネットワークにつながっているか確認してください')); };
+        document.head.appendChild(sc);
+      });
+      return pdfJsPromise;
+    };
+    // PDFの各ページの文字と位置を取り出し、週報の時間割として読む（src/weekly-report.js）
+    const readWeeklyReportPdf = async (file, today) => {
+      const lib = await loadPdfJs();
+      const data = new Uint8Array(await file.arrayBuffer());
+      const doc = await lib.getDocument({ data, cMapUrl: `${PDFJS_BASE}cmaps/`, cMapPacked: true, isEvalSupported: false }).promise;
+      const pages = [];
+      for (let i = 1; i <= Math.min(doc.numPages, 12); i++) {
+        const page = await doc.getPage(i);
+        const tc = await page.getTextContent();
+        pages.push({ items: tc.items, height: page.getViewport({ scale: 1 }).height });
+      }
+      doc.destroy();
+      return parseWeeklyReportPages(pages, { today });
+    };
 
     // 基本時間割と曜日ごとの日課は年度ごとに持つ。
     // 旧形式（{"0-p1":{...}} のフラットな形）は年度をまたいだ共通設定として扱い、
@@ -1581,6 +1617,12 @@
       const [aiImportText, setAiImportText] = useState('');
       const [aiImportError, setAiImportError] = useState('');
       const [aiImportResult, setAiImportResult] = useState(null);
+      // 週報PDFからの時間割の取り込み
+      const [showWeeklyReport, setShowWeeklyReport] = useState(false);
+      const [weeklyReport, setWeeklyReport] = useState(null); // { fileName, days:[...+checked], warnings }
+      const [weeklyReportBusy, setWeeklyReportBusy] = useState(false);
+      const [weeklyReportError, setWeeklyReportError] = useState('');
+      const [weeklyReportGrade, setWeeklyReportGrade] = useState(() => { try { return localStorage.getItem('ep_weeklyReportGrade') || ''; } catch (e) { return ''; } });
       const savedRangeRef = useRef(null);
 
       const [penColor, setPenColor] = useState('#0f172a');
@@ -3704,7 +3746,7 @@
           if (isNoClassType(getDaySetting(ds, di).type)) continue;
           const tmpl = getTemplateFor(ds);
           for (const pid of ['p1','p2','p3','p4','p5','p6']) {
-            if ((tmpl[`${getRoutineDayIdx(ds, di)}-${pid}`]?.subject || '').trim() !== target) continue;
+            if ((tmpl[getSlotKey(ds, di, pid)]?.subject || '').trim() !== target) continue;
             const ov = weeklyData[`${ds}-${pid}`];
             if (ov && !ov.useTemplate && !samePat.test((ov.subject || '').split('\n')[0].trim())) continue;
             count++;
@@ -4121,6 +4163,21 @@
       const getRoutineDayIdx = (ds, di, ws = weeklySettings) => {
         const r = ws[ds]?.routine;
         return Number.isInteger(r) && r >= 0 && r < 7 ? r : di;
+      };
+      // 週報から取り込んだ日は、時限ごとに「どの曜日の何限の時間割を行うか」を settings.slots に持つ。
+      //  値: "4-p1"（金曜1限の基本時間割）／ "#美化"（その名前の活動）／ ""（授業なし）
+      // その時限の基本時間割のキー（"曜日-時限"）を返す。活動・授業なしは null
+      const hasDaySlots = (ds, ws = weeklySettings) => !!(ws[ds]?.slots && typeof ws[ds].slots === 'object');
+      const getSlotKey = (ds, di, pid, ws = weeklySettings) => {
+        const sl = ws[ds]?.slots;
+        if (sl && typeof sl === 'object' && Object.prototype.hasOwnProperty.call(sl, pid)) return /^[0-6]-p[1-6]$/.test(sl[pid] || '') ? sl[pid] : null;
+        return `${getRoutineDayIdx(ds, di, ws)}-${pid}`;
+      };
+      // 週報の時限の値から、週案のコマに書く中身（基本時間割の写し・活動名・空）を作る
+      const slotValueCell = (tmpl, v) => {
+        if (/^[0-6]-p[1-6]$/.test(v || '')) return { ...(tmpl[v] || { subject: '', memo: '' }) };
+        if ((v || '').startsWith('#')) return { subject: v.slice(1), memo: '' };
+        return { subject: '', memo: '' };
       };
       const syncEventToYearly = (dateStr, nextSubject) => {
         if (!dateStr) return;
@@ -4550,7 +4607,7 @@
             // 起点のコマと、同じ日のそれより前の時限は対象外
             if (dstr === fromDateStr && periodIds.indexOf(p) <= fromPIdx) continue;
             const existing = weekly[`${dstr}-${p}`];
-            const tmpl = getTemplateFor(dstr)[`${getRoutineDayIdx(dstr, dayIdx)}-${p}`];
+            const tmpl = getTemplateFor(dstr)[getSlotKey(dstr, dayIdx, p)];
             const tmplMatches = tmpl?.subject?.trim() === expectedTmpl;
             // 振替で時間割の教科名（例「22社会」）を写しただけのコマも空きとみなす
             const isEmptyCell = !existing || existing.useTemplate || !existing.subject || existing.subject.trim() === '' || existing.subject.trim() === expectedTmpl;
@@ -4805,7 +4862,7 @@
         if (!templateEntries.length) templateEntries.push(getTemplateEntry(baseTemplate, null, {}));
         const subjOf = (c) => (c?.subject || '').trim();
         const isStaleTimetableCopy = (ds, pid, cell) => {
-          if (ws[ds]?.routine !== undefined) return false;
+          if (ws[ds]?.routine !== undefined || hasDaySlots(ds, ws)) return false;
           const subj = subjOf(cell);
           if (!subj || subj.includes('\n')) return false;
           const [y, m, d] = ds.split('-').map(Number);
@@ -4842,8 +4899,10 @@
             if (!prev || sk < prev.sk) firstCleared[hit.t.key] = { sk, ui: hit.ui, h: hit.h };
             delete nd[key];
             cleared++;
-            // 振替した日は、振替先の曜日の時間割を写したコマに戻しておく（入れ直せなかったときもその曜日の教科が残る）
-            if (ws[ds]?.routine !== undefined) {
+            // 振替した日・週報を取り込んだ日は、その日の時間割を写したコマに戻しておく（入れ直せなかったときもその教科が残る）
+            if (hasDaySlots(ds, ws)) {
+              nd[key] = { ...slotValueCell(getTemplateFor(ds), ws[ds].slots[pid]), useTemplate: false };
+            } else if (ws[ds]?.routine !== undefined) {
               const [y, m, d] = ds.split('-').map(Number);
               const ri = getRoutineDayIdx(ds, (new Date(y, m - 1, d).getDay() + 6) % 7, ws);
               nd[key] = { ...(getTemplateFor(ds)[`${ri}-${pid}`] || {}), useTemplate: false };
@@ -4873,15 +4932,15 @@
           const i = (cd.getDay() + 6) % 7;
           const setting = getDaySetting(ds, i, ws);
           if (isNoClassType(setting.type)) continue;
-          const ri = getRoutineDayIdx(ds, i, ws);
 
           for (const pid of periodIds) {
             const wk = `${ds}-${pid}`;
             const ov = nd[wk];
-            const tmpl = getTemplateFor(ds)[`${ri}-${pid}`];
+            const slotKey = getSlotKey(ds, i, pid, ws);
+            const tmpl = slotKey ? getTemplateFor(ds)[slotKey] : null;
             if (!tmpl || !tmpl.subject || !tmpl.subject.trim()) continue;
-            // 振替で時間割の教科名を写しただけのコマは、単元の続きを入れてよい
-            const isRoutineCopy = ri !== i && ov && (ov.subject || '').trim() === tmpl.subject.trim();
+            // 振替・週報の取り込みで時間割の教科名を写しただけのコマは、単元の続きを入れてよい
+            const isRoutineCopy = (slotKey !== `${i}-${pid}` || hasDaySlots(ds, ws)) && ov && (ov.subject || '').trim() === tmpl.subject.trim();
             if (ov && !ov.useTemplate && !isRoutineCopy) continue;
             const match = findSyllabusMatch(tmpl.subject.trim(), up);
             if (!match) continue;
@@ -4949,11 +5008,17 @@
       const hasAutoSyllabus = () => syllabusData.some(s => s.type === 'auto' && s.units?.length);
       // 単元の連番が入ったコマ（入れ直すときの起点になるので、振替・リセットの時点では消さずに残す）
       const isAutoLessonCell = (cell) => AUTO_LESSON_PAT.test((cell?.subject || '').trim());
-      const refillAfterRoutineChange = (target, nd, ns) => {
+      const refillAfterRoutineChange = (target, nd, ns, lastDs = target) => {
         if (!hasAutoSyllabus()) return { weekly: nd, changed: false };
         const [y, m, d] = target.split('-').map(Number);
         const start = new Date(y, m - 1, d);
         const end = new Date(start); end.setDate(end.getDate() + (7 - ((start.getDay() + 6) % 7)));
+        // lastDs：週報の取り込みなど、複数の日を変えたときの最後の日（その週の終わりまで入れ直す）
+        if (lastDs > target) {
+          const [qy, qm, qd] = lastDs.split('-').map(Number);
+          const q = new Date(qy, qm - 1, qd); q.setDate(q.getDate() + (7 - ((q.getDay() + 6) % 7)));
+          if (q > end) end.setTime(q.getTime());
+        }
         let lastAuto = '';
         Object.keys(nd).forEach(k => {
           if (!/^\d{4}-\d{2}-\d{2}-p[1-6]$/.test(k)) return;
@@ -4977,29 +5042,32 @@
       const ROUTINE_FIXED_ROWS = ['event', 'diary'];
       const sameTimetableCell = (a, b) => (a?.subject || '').trim() === (b?.subject || '').trim() && (a?.memo || '').trim() === (b?.memo || '').trim();
       const hasCellContent = (c) => !!(c && !c.useTemplate && ((c.subject || '').trim() || (c.memo || '').trim() || c.handwriting || (c.events || []).some(e => (e.subject || '').trim() || (e.memo || '').trim())));
-      const rebuildDayForRoutine = (target, di, fromIdx, toIdx, nd) => {
+      // opts.fromSlots / opts.toSlots：週報から取り込んだ日の時限ごとの時間割（settings.slots）。前と後のそれぞれで使う
+      const rebuildDayForRoutine = (target, di, fromIdx, toIdx, nd, opts = {}) => {
         const tmpl = getTemplateFor(target);
         const keepAuto = hasAutoSyllabus();
-        // toIdx が本来の曜日なら、時間割どおりのコマは週案から外して基本時間割をそのまま見せる
-        const writeTo = (k, t) => { if (toIdx === di) delete nd[k]; else nd[k] = { ...(t || {}), useTemplate: false }; };
+        const { fromSlots, toSlots } = opts;
+        const cellOf = (idx, slots, rid) => (slots && Object.prototype.hasOwnProperty.call(slots, rid)) ? slotValueCell(tmpl, slots[rid]) : tmpl[`${idx}-${rid}`];
+        // toIdx が本来の曜日なら、時間割どおりのコマは週案から外して基本時間割をそのまま見せる（週報の時限は書き込む）
+        const writeTo = (k, t, rid) => { if (toIdx === di && !(toSlots && Object.prototype.hasOwnProperty.call(toSlots, rid))) delete nd[k]; else nd[k] = { ...(t || {}), useTemplate: false }; };
         ROWS.forEach(r => {
           if (ROUTINE_FIXED_ROWS.includes(r.id)) return;
           const k = `${target}-${r.id}`;
           const cur = nd[k];
-          const fromT = tmpl[`${fromIdx}-${r.id}`], toT = tmpl[`${toIdx}-${r.id}`];
+          const fromT = cellOf(fromIdx, fromSlots, r.id), toT = cellOf(toIdx, toSlots, r.id);
           const isPlainCopy = !hasCellContent(cur) || (sameTimetableCell(cur, fromT) && !cur.handwriting && !(cur.events || []).length);
           if (PERIOD_IDS.includes(r.id)) {
             if ((fromT?.subject || '').trim() === (toT?.subject || '').trim()) {
               // 教科が変わらないコマは、入っている内容をそのまま残す（写しただけのコマは新しい曜日にそろえる）
-              if (isPlainCopy) writeTo(k, toT);
+              if (isPlainCopy) writeTo(k, toT, r.id);
               return;
             }
             if (keepAuto && isAutoLessonCell(cur)) return;
-            writeTo(k, toT);
+            writeTo(k, toT, r.id);
             return;
           }
           if (!isPlainCopy) return;
-          writeTo(k, toT);
+          writeTo(k, toT, r.id);
         });
         return nd;
       };
@@ -5034,7 +5102,7 @@
         const ns = { ...weeklySettings };
         const nextSet = routineDaySetting(target, di, sIdx);
         if (nextSet) ns[target] = nextSet; else delete ns[target];
-        let nd = rebuildDayForRoutine(target, di, fromIdx, sIdx, { ...weeklyData });
+        let nd = rebuildDayForRoutine(target, di, fromIdx, sIdx, { ...weeklyData }, { fromSlots: weeklySettings[target]?.slots });
         const res = refillAfterRoutineChange(target, nd, ns);
         nd = res.weekly;
         if (res.syllabus) saveSyllabus(res.syllabus);
@@ -5047,12 +5115,83 @@
         const ns = { ...weeklySettings };
         const nextSet = routineDaySetting(target, di, di);
         if (nextSet) ns[target] = nextSet; else delete ns[target];
-        let nd = rebuildDayForRoutine(target, di, fromIdx, di, { ...weeklyData });
+        let nd = rebuildDayForRoutine(target, di, fromIdx, di, { ...weeklyData }, { fromSlots: weeklySettings[target]?.slots });
         const res = refillAfterRoutineChange(target, nd, ns);
         nd = res.weekly;
         if (res.syllabus) saveSyllabus(res.syllabus);
         saveAll(baseTemplate, templateSettings, nd, ns);
         showToast(`振替をリセットしました${res.changed ? '（単元の続きを入れ直しました）' : ''}`);
+      };
+
+      // ===== 週報PDFから時間割（どの曜日の何限を行うか）を取り込む =====
+      const closeWeeklyReport = () => { setShowWeeklyReport(false); setWeeklyReport(null); setWeeklyReportError(''); setWeeklyReportBusy(false); };
+      const onWeeklyReportFile = async (file) => {
+        if (!file) return;
+        setWeeklyReportError(''); setWeeklyReport(null); setWeeklyReportBusy(true);
+        try {
+          const r = await readWeeklyReportPdf(file, formatDate(getJSTDate()));
+          if (!r.days.some(d => d.hasTimetable)) throw new Error(r.warnings[0] || 'このPDFからは時間割欄を読み取れませんでした（文字の入っていない画像だけのPDFは読めません）');
+          setWeeklyReport({ fileName: file.name, warnings: r.warnings, days: r.days.map(d => ({ ...d, checked: d.hasTimetable })) });
+        } catch (err) {
+          setWeeklyReportError(err?.message || 'PDFを読み取れませんでした');
+        } finally {
+          setWeeklyReportBusy(false);
+        }
+      };
+      const weeklyReportGradeNum = weeklyReportGrade ? Number(weeklyReportGrade) : null;
+      // その日の各時限に何を行うか（settings.slots の形）。先生の基本時間割の教科と学年で、どの学年の行を使うか決める
+      const weeklyReportSlotsFor = (day) => {
+        const tmpl = getTemplateFor(day.date);
+        const res = resolveWeeklyReportSlots(day.grades, (d, p) => (tmpl[`${d}-p${p}`]?.subject || '').trim(), weeklyReportGradeNum);
+        const slots = {};
+        PERIOD_IDS.forEach((pid, i) => {
+          const r = res[i];
+          slots[pid] = !r ? '' : r.slot.text ? `#${r.slot.text}` : `${r.slot.day}-p${r.slot.period}`;
+        });
+        return slots;
+      };
+      // 曜日課（朝・昼休・放課後の欄と、日の見出しに使う）：週報の「水日課」の記載、なければ時間割でいちばん多い曜日
+      const weeklyReportRoutineOf = (day, slots) => {
+        if (Number.isInteger(day.routineHint) && day.routineHint >= 0) return day.routineHint;
+        const counts = {};
+        Object.values(slots).forEach(v => { const m = /^(\d)-p/.exec(v || ''); if (m) counts[m[1]] = (counts[m[1]] || 0) + 1; });
+        const top = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+        return top ? Number(top[0]) : dayIdxOf(day.date);
+      };
+      const applyWeeklyReport = () => {
+        const sel = (weeklyReport?.days || []).filter(d => d.checked && d.hasTimetable);
+        if (!sel.length) return;
+        const ns = { ...weeklySettings };
+        let nd = { ...weeklyData };
+        sel.forEach(day => {
+          const ds = day.date, di = dayIdxOf(ds);
+          const slots = weeklyReportSlotsFor(day);
+          const routine = weeklyReportRoutineOf(day, slots);
+          const fromIdx = getRoutineDayIdx(ds, di, ns);
+          const fromSlots = ns[ds]?.slots;
+          let next = routineDaySetting(ds, di, routine);
+          if (!next) {
+            const rest = { ...ns }; delete rest[ds];
+            const { inferred, impact, routine: _r, slots: _s, ...plain } = getDaySetting(ds, di, rest);
+            next = plain;
+          }
+          next = { ...next, slots };
+          if (routine !== di) next.routine = routine; else delete next.routine;
+          if (day.scheduleType) next.type = day.scheduleType;
+          // 時間割のある日は授業日（休日・休業の推定になっていても授業を入れる）
+          if (isNoClassType(next.type)) next.type = 'normal';
+          ns[ds] = next;
+          nd = rebuildDayForRoutine(ds, di, fromIdx, routine, nd, { fromSlots, toSlots: slots });
+        });
+        const res = refillAfterRoutineChange(sel[0].date, nd, ns, sel[sel.length - 1].date);
+        nd = res.weekly;
+        if (res.syllabus) saveSyllabus(res.syllabus);
+        saveAll(baseTemplate, templateSettings, nd, ns);
+        try { localStorage.setItem('ep_weeklyReportGrade', weeklyReportGrade); } catch (e) {}
+        closeWeeklyReport();
+        const [, m1, d1] = sel[0].date.split('-').map(Number);
+        setCurrentWeekStart(getMonday(new Date(Number(sel[0].date.slice(0, 4)), m1 - 1, d1)));
+        showToast(`📄 週報の時間割を${sel.length}日分登録しました${res.changed ? '（単元の続きを入れ直しました）' : ''}`);
       };
 
       const openViewModal = (data, ds, row, di, day, isH) => {
@@ -6312,6 +6451,9 @@
                             <button onClick={() => setShowAiImport(true)} className="action-btn text-[10px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2.5 py-1.5 rounded-lg hover:bg-indigo-100 transition-colors flex items-center gap-1 whitespace-nowrap" title="AIチャットで読み取った月報・週報のデータを貼り付けて取り込み">
                               📋 予定取込
                             </button>
+                            <button onClick={() => setShowWeeklyReport(true)} className="action-btn text-[10px] font-bold text-teal-700 bg-teal-50 border border-teal-200 px-2.5 py-1.5 rounded-lg hover:bg-teal-100 transition-colors flex items-center gap-1 whitespace-nowrap" title="週報のPDFから、各日にどの曜日の何限を行うかを読み取って授業コマを登録">
+                              📄 週報PDF
+                            </button>
                           </div>
                         )}
                         {isMobile && syllabusData.some(s => s.type === 'auto' && s.units?.length > 0) && (
@@ -6323,6 +6465,11 @@
                               📚 全期間
                             </button>
                           </>
+                        )}
+                        {isMobile && (
+                          <button onClick={() => setShowWeeklyReport(true)} className="text-[10px] font-bold text-teal-700 bg-teal-50 border border-teal-200 px-2 py-1.5 rounded-lg transition-colors shrink-0 whitespace-nowrap" title="週報PDFから時間割を登録">
+                            📄 週報
+                          </button>
                         )}
                       </div>
                     ) : (
@@ -6443,7 +6590,7 @@
                                   <div className="relative flex-1 min-w-0">
                                     <select value="" onChange={(e) => { const v=e.target.value; if(v==='revert') handleRevertDay(ds); else if(v!=='') handleCopyDay(ds,v); }}
                                       className={`w-full h-full text-[7px] sm:text-[8px] font-bold rounded-md px-0.5 sm:px-1 py-0.5 outline-none cursor-pointer text-center appearance-none transition-colors ${isHoliday ? 'bg-white/60 text-rose-600 border border-rose-200' : 'bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-600 text-slate-500 dark:text-slate-400'}`}>
-                                      <option value="" disabled>{DAYS[setting.routine !== undefined ? setting.routine : i]}曜日課</option><option value="revert">リセット</option>
+                                      <option value="" disabled>{setting.slots ? '週報' : `${DAYS[setting.routine !== undefined ? setting.routine : i]}曜日課`}</option><option value="revert">リセット</option>
                                       {DAYS.map((dn,di) => <option key={di} value={di}>{dn}曜日課</option>)}
                                     </select>
                                   </div>
@@ -6462,10 +6609,10 @@
                                 </div>
                               )}
                               {activeTab==='weekly' && isMobile && (
-                                <div className={`${mobileDayOnly ? (mobileDayCount === 1 ? 'text-xs rounded-lg px-2 py-1 mt-0.5' : 'text-[10px] rounded-md px-1 py-0.5 mt-0.5') : 'text-[7px] rounded px-0.5 py-px mt-px'} font-bold border ${setting.routine !== undefined ? 'border-indigo-300 text-indigo-700 bg-indigo-50' : 'border-slate-200 text-slate-500 bg-white'}`}>
+                                <div className={`${mobileDayOnly ? (mobileDayCount === 1 ? 'text-xs rounded-lg px-2 py-1 mt-0.5' : 'text-[10px] rounded-md px-1 py-0.5 mt-0.5') : 'text-[7px] rounded px-0.5 py-px mt-px'} font-bold border ${setting.routine !== undefined || setting.slots ? 'border-indigo-300 text-indigo-700 bg-indigo-50' : 'border-slate-200 text-slate-500 bg-white'}`}>
                                   <select value="" aria-label="曜日課を選ぶ" onChange={(e) => { const v=e.target.value; if(v==='revert') handleRevertDay(ds); else if(v!=='') handleCopyDay(ds,v); }} className="bg-transparent font-bold w-full text-center outline-none appearance-none cursor-pointer">
-                                    <option value="" disabled>{DAYS[setting.routine !== undefined ? setting.routine : i]}曜日課</option>
-                                    {setting.routine !== undefined && <option value="revert">リセット</option>}
+                                    <option value="" disabled>{setting.slots ? '週報' : `${DAYS[setting.routine !== undefined ? setting.routine : i]}曜日課`}</option>
+                                    {(setting.routine !== undefined || setting.slots) && <option value="revert">リセット</option>}
                                     {DAYS.map((dn,di) => <option key={di} value={di}>{dn}曜日課</option>)}
                                   </select>
                                 </div>
@@ -7733,6 +7880,91 @@
                       <div className="flex gap-2 pt-1">
                         <button onClick={() => { setAiImportResult(null); setAiImportError(''); }} className="flex-1 bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 text-slate-600 dark:text-slate-300 py-2.5 rounded-xl font-black hover:bg-slate-50 dark:hover:bg-slate-600 transition-colors">← やり直す</button>
                         <button onClick={applyAiImport} disabled={aiImportResult.events.every(e=>!e.checked) && aiImportResult.timetable.every(t=>!t.checked)} className="flex-1 bg-emerald-600 text-white py-2.5 rounded-xl font-black shadow-md hover:bg-emerald-700 transition-colors disabled:opacity-40">✅ 取り込む</button>
+                      </div>
+                    </React.Fragment>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 週報PDFの取り込みモーダル */}
+          {showWeeklyReport && (
+            <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm z-[100] flex items-center justify-center p-3" onClick={closeWeeklyReport}>
+              <div className="bg-white dark:bg-slate-800 rounded-2xl shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden" onClick={(e) => e.stopPropagation()}>
+                <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700 flex justify-between items-center bg-slate-50 dark:bg-slate-900/60 shrink-0">
+                  <span className="font-black text-slate-800 dark:text-slate-100">📄 週報PDFから時間割を登録</span>
+                  <button onClick={closeWeeklyReport} className="text-slate-400 hover:text-slate-600 text-2xl font-black">&times;</button>
+                </div>
+                <div className="p-5 overflow-y-auto space-y-4">
+                  <p className="text-xs font-bold text-slate-600 dark:text-slate-300">週報のPDFを選ぶと、右側の「時間割」欄（「水1」「金4」「美化」など）を読み取り、各日の各時限に<b>どの曜日の何限の授業を行うか</b>を週案に登録します。授業は基本時間割の教科で入り、単元計画があれば続きの単元も入れ直します。</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl font-black text-sm shadow-md cursor-pointer transition-colors ${weeklyReportBusy ? 'bg-slate-300 text-slate-600' : 'bg-teal-600 text-white hover:bg-teal-700'}`}>
+                      {weeklyReportBusy ? '⏳ 読み取り中…' : (weeklyReport ? '📂 別のPDFを選ぶ' : '📂 週報PDFを選ぶ')}
+                      <input type="file" accept="application/pdf,.pdf" className="hidden" disabled={weeklyReportBusy} onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; onWeeklyReportFile(f); }} />
+                    </label>
+                    {weeklyReport && <span className="text-xs font-bold text-slate-500 dark:text-slate-400 truncate max-w-[16rem]">{weeklyReport.fileName}</span>}
+                    <label className="ml-auto flex items-center gap-1.5 text-xs font-bold text-slate-600 dark:text-slate-300" title="学年ごとに時間割が違う日に、学年のない教科・活動（道徳・学活・美化など）をどの学年の行で入れるか">
+                      所属学年
+                      <select value={weeklyReportGrade} onChange={(e) => setWeeklyReportGrade(e.target.value)} className="border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900/60 rounded-lg px-2 py-1 font-bold">
+                        <option value="">自動</option><option value="1">1年</option><option value="2">2年</option><option value="3">3年</option>
+                      </select>
+                    </label>
+                  </div>
+                  {weeklyReportError && <p className="text-xs font-bold text-rose-600 bg-rose-50 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-800 rounded-lg p-2.5">⚠️ {weeklyReportError}</p>}
+                  {weeklyReport && weeklyReport.warnings.map((w, i) => <p key={i} className="text-xs font-bold text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-2">⚠️ {w}</p>)}
+                  {weeklyReport && (
+                    <div className="overflow-x-auto border border-slate-200 dark:border-slate-700 rounded-xl">
+                      <table className="w-full text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                        <thead className="bg-slate-50 dark:bg-slate-900/60 text-slate-500 dark:text-slate-400">
+                          <tr><th className="p-1.5 w-6"></th><th className="p-1.5 text-left whitespace-nowrap">日付</th><th className="p-1.5 whitespace-nowrap">日課</th>{PERIOD_IDS.map((pid, i) => <th key={pid} className="p-1.5 whitespace-nowrap">{i + 1}限</th>)}</tr>
+                        </thead>
+                        <tbody>
+                          {weeklyReport.days.map((day, di) => {
+                            const [, mm, dd] = day.date.split('-').map(Number);
+                            const wd = DAYS[day.dayIdx];
+                            if (!day.hasTimetable) return (
+                              <tr key={day.date} className="border-t border-slate-100 dark:border-slate-700 text-slate-400">
+                                <td></td><td className="p-1.5 whitespace-nowrap">{mm}/{dd}（{wd}）</td><td colSpan={7} className="p-1.5">時間割なし（登録しません）</td>
+                              </tr>
+                            );
+                            const slots = weeklyReportSlotsFor(day);
+                            const tmpl = getTemplateFor(day.date);
+                            const routine = weeklyReportRoutineOf(day, slots);
+                            return (
+                              <tr key={day.date} className={`border-t border-slate-100 dark:border-slate-700 ${day.checked ? '' : 'opacity-40'}`}>
+                                <td className="p-1.5 text-center"><input type="checkbox" checked={day.checked} onChange={() => setWeeklyReport(r => ({ ...r, days: r.days.map((x, xi) => xi === di ? { ...x, checked: !x.checked } : x) }))} /></td>
+                                <td className="p-1.5 whitespace-nowrap">{mm}/{dd}（{wd}）{!day.weekdayOk && <span className="text-rose-600" title="日付と曜日が合いません">⚠️</span>}</td>
+                                <td className="p-1.5 text-center whitespace-nowrap">
+                                  <div className="text-indigo-700 dark:text-indigo-300">{DAYS[routine]}曜日課</div>
+                                  {day.scheduleType && <div className={`inline-block mt-0.5 px-1 rounded border text-[10px] ${SCHEDULE_TYPES[day.scheduleType].color}`}>{SCHEDULE_TYPES[day.scheduleType].label}</div>}
+                                </td>
+                                {PERIOD_IDS.map(pid => {
+                                  const v = slots[pid];
+                                  if (!v) return <td key={pid} className="p-1.5 text-center whitespace-nowrap text-slate-300 dark:text-slate-600">—</td>;
+                                  if (v.startsWith('#')) return <td key={pid} className="p-1.5 text-center whitespace-nowrap text-amber-700 dark:text-amber-300">{v.slice(1)}</td>;
+                                  const [sd, sp] = v.split('-p');
+                                  const subj = (tmpl[v]?.subject || '').trim();
+                                  return (
+                                    <td key={pid} className="p-1.5 text-center whitespace-nowrap">
+                                      <div className="text-[9px] text-slate-400">{DAYS[Number(sd)]}{sp}</div>
+                                      <div className={subj ? '' : 'text-slate-300 dark:text-slate-600'}>{subj || '空き'}</div>
+                                    </td>
+                                  );
+                                })}
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                  {weeklyReport && (
+                    <React.Fragment>
+                      <p className="text-[11px] font-bold text-slate-500 dark:text-slate-400">登録すると、チェックした日の授業コマが上の内容に入れ替わります（手で入れた予定や単元テスト・自習のコマは残します）。日の見出しの「週報」から「リセット」でいつでも元の時間割に戻せます。</p>
+                      <div className="flex gap-2">
+                        <button onClick={closeWeeklyReport} className="flex-1 bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 text-slate-600 dark:text-slate-300 py-2.5 rounded-xl font-black hover:bg-slate-50 dark:hover:bg-slate-600 transition-colors">やめる</button>
+                        <button onClick={applyWeeklyReport} disabled={!weeklyReport.days.some(d => d.checked && d.hasTimetable)} className="flex-1 bg-emerald-600 text-white py-2.5 rounded-xl font-black shadow-md hover:bg-emerald-700 transition-colors disabled:opacity-40">✅ 週案に登録する</button>
                       </div>
                     </React.Fragment>
                   )}
