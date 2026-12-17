@@ -3521,7 +3521,8 @@
         } catch(e) { showToast('自動バックアップを読み込めませんでした'); }
       };
 
-      const saveToFirestore = async (name, data) => {
+      // prevData：この保存のもとになった手元の内容。渡すと、この編集で消した項目をクラウドからも消す（mergeSavePatch）
+      const saveToFirestore = async (name, data, prevData) => {
         // ローカル保存は呼び出し側ですでに完了しているため、クラウド未準備時は再送用に保持する。
         if(!cloudDataLoaded.current || !navigator.onLine){
           pendingCloudSavesRef.current[name] = data;
@@ -3532,7 +3533,8 @@
           // 最後に見たクラウドの内容から変わった所だけを送る（他の端末で入れた予定を、この端末の古い内容で上書きしない）
           const full = cleanData(data);
           const base = cloudDocBaseRef.current[name];
-          const payload = base ? mergeSavePatch(base, full) : full;
+          const deleteValue = prevData !== undefined && window.__firestoreMod?.deleteField ? window.__firestoreMod.deleteField() : undefined;
+          const payload = base ? mergeSavePatch(base, full, { prev: deleteValue !== undefined ? cleanData(prevData) : undefined, deleteValue }) : full;
           lastLocalSaveRef.current[name] = Date.now();
           if (base && Object.keys(payload).length === 0) {
             delete pendingCloudSavesRef.current[name];
@@ -3542,7 +3544,7 @@
           try {
             setSaveStatus('saving');
             await window.__firebaseSetDoc(window.__firebaseDoc(window.__firebaseDb,'users',cloudUser.uid,'teacherPlanner',name), payload, {merge:true});
-            cloudDocBaseRef.current[name] = mergeApplyPatch(cloudDocBaseRef.current[name] || {}, payload);
+            cloudDocBaseRef.current[name] = mergeApplyPatch(cloudDocBaseRef.current[name] || {}, payload, deleteValue);
             lastLocalSaveRef.current[name] = Date.now();
             delete pendingCloudSavesRef.current[name];
             setLastSavedAt(new Date());
@@ -3596,14 +3598,16 @@
       };
 
       // 変化のあった年度だけを保存し、年度が増えたときは目次も更新する
-      const saveWeeklyDocs = (w, ws) => {
+      // prevW / prevWs：この編集のもとになった週案（渡すと、消したコマ・日課の設定をクラウドからも消す）
+      const saveWeeklyDocs = (w, ws, prevW, prevWs) => {
         const parts = splitWeeklyByYear(w, ws);
+        const prevParts = prevW ? splitWeeklyByYear(prevW, prevWs || {}) : null;
         const years = Object.keys(parts);
         years.forEach(y => {
           const json = JSON.stringify(parts[y]);
           if (weeklySavedRef.current[y] === json) return;
           weeklySavedRef.current[y] = json;
-          saveToFirestore(`weekly_${y}`, parts[y]);
+          saveToFirestore(`weekly_${y}`, parts[y], prevParts ? (prevParts[y] || {}) : undefined);
         });
         const prev = weeklyYearsRef.current;
         if (!prev || years.some(y => prev.indexOf(y) === -1)) {
@@ -3614,7 +3618,7 @@
       };
       saveWeeklyDocsRef.current = saveWeeklyDocs;
 
-      const saveAll = (t,ts,w,ws) => { if (!isUndoRedo.current) pushUndo(getCurrentSnapshot()); setBaseTemplate(t); setTemplateSettings(ts); setWeeklyData(w); setWeeklySettings(ws); saveToFirestore('template',{baseTemplate:t,templateSettings:ts}); saveWeeklyDocs(w,ws); saveToLocal({baseTemplate:t,templateSettings:ts,weeklyData:w,weeklySettings:ws}); };
+      const saveAll = (t,ts,w,ws) => { if (!isUndoRedo.current) pushUndo(getCurrentSnapshot()); setBaseTemplate(t); setTemplateSettings(ts); setWeeklyData(w); setWeeklySettings(ws); saveToFirestore('template',{baseTemplate:t,templateSettings:ts}); saveWeeklyDocs(w,ws,weeklyData,weeklySettings); saveToLocal({baseTemplate:t,templateSettings:ts,weeklyData:w,weeklySettings:ws}); };
       const saveTodos = (nt) => { if (!isUndoRedo.current) pushUndo(getCurrentSnapshot()); setTodos(nt); saveToFirestore('todos',{todos:nt}); saveToLocal({todos:nt}); };
       const saveNotes = (nn) => { setNotesData(nn); saveToFirestore('notes',{notes:nn}); saveToLocal({notesData:nn}); };
       const saveSyllabus = (ns) => { setSyllabusData(ns); saveToFirestore('syllabus',{syllabus:ns}); saveToLocal({syllabusData:ns}); };
