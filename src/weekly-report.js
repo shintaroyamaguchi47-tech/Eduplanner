@@ -21,6 +21,8 @@ const parseWeeklyReportSlot = (raw) => {
   if (!s) return null;
   const m = s.match(/^([月火水木金土日])(?:曜)?([1-6])(?:限)?$/);
   if (m) return { day: WR_DAYS.indexOf(m[1]), period: Number(m[2]) };
+  // 略記：「道」＝道徳
+  if (s === '道') return { text: '道徳' };
   return { text: s };
 };
 
@@ -118,15 +120,19 @@ const parseWeeklyReportPage = (items, opts = {}) => {
   const noteRight = tableLeft - pitch * 1.5;
   const dutyHead = its.find(it => it.s === '日直' && it.y < anchors[0].y);
   const longLeft = Math.min(...its.filter(it => it.y > anchors[0].y - 12 && it.y < bottom && it.cx < noteRight && it.s.length >= 6).map(it => it.x));
-  const eventLeft = dutyHead ? dutyHead.x + dutyHead.w + 3 : (Number.isFinite(longLeft) ? longLeft - 2 : Infinity);
+  const eventLeft = dutyHead ? dutyHead.x + dutyHead.w + 1 : (Number.isFinite(longLeft) ? longLeft - 2 : Infinity);
 
-  // 3) 日付：見出しの「12月21日」から月を決め、日が戻ったら翌月にする
+  // 3) 日付：見出しの「週報12月21日(月)」（週報）や「1月行事予定表」（月報）から月を決め、日が戻ったら翌月にする。
+  //    月報の隅の作成日（「2026年3月30日」）は見出しではないので使わない
   const allText = its.map(it => it.s).join(' ');
-  const title = allText.match(/(\d{1,2})月(\d{1,2})日/);
-  let month = title ? Number(title[1]) : null;
+  const weekTitle = allText.match(/(\d{1,2})月(\d{1,2})日[(（][月火水木金土日][)）]/);
+  const monthTitle = allText.match(/(\d{1,2})月(?:の)?(?:行事)?(?:予定|月報)/);
+  const anyDate = allText.match(/(?<!年)(\d{1,2})月(\d{1,2})日/);
+  const title = weekTitle || anyDate;
+  let month = weekTitle ? Number(weekTitle[1]) : monthTitle ? Number(monthTitle[1]) : anyDate ? Number(anyDate[1]) : null;
   if (!month && opts.month) month = opts.month;
-  if (!month) { warnings.push('週報の見出しから月が読み取れませんでした'); return { days: [], warnings }; }
-  const firstDay = title ? Number(title[2]) : anchors[0].day;
+  if (!month) { warnings.push('見出しから月が読み取れませんでした'); return { days: [], warnings }; }
+  const firstDay = weekTitle ? Number(weekTitle[2]) : (!monthTitle && anyDate) ? Number(anyDate[2]) : anchors[0].day;
   let year = weeklyReportYearFor(month, firstDay, allText, opts.today);
   const startMonth = month, startYear = year;
   let prevDay = firstDay;
@@ -135,8 +141,10 @@ const parseWeeklyReportPage = (items, opts = {}) => {
   anchors.forEach((a, ai) => {
     if (a.day < prevDay) { month++; if (month > 12) { month = 1; year++; } }
     prevDay = a.day;
-    const top = a.y - a.h - 2;
-    const end = Math.min(ai + 1 < anchors.length ? anchors[ai + 1].y - anchors[ai + 1].h - 2 : Infinity, bottom);
+    // 日の欄は日付の数字の高さから始まる（月報では前の日の最後の行が、次の日付のすぐ上にある）
+    const topOf = (x) => x.y - Math.min(x.h * 0.5, 4.5);
+    const top = Math.max(topOf(a), header.y + 2);
+    const end = Math.min(ai + 1 < anchors.length ? topOf(anchors[ai + 1]) : Infinity, bottom);
     const inBand = (it) => it.y >= top && it.y < end;
 
     // 学年のラベル（時間割欄のすぐ左の「1」「2」「3」）と、同じ高さの各時限の文字
@@ -151,10 +159,10 @@ const parseWeeklyReportPage = (items, opts = {}) => {
       });
 
     const noteText = its.filter(it => inBand(it) && it.cx < tableLeft - pitch * 1.5).sort((p, q) => (p.y - q.y) || (p.x - q.x)).map(it => it.s).join('');
-    const hint = noteText.match(/([月火水木金])日課/);
-    // 行事：行事の欄（校内・校外）の文字を1つずつ候補にする。「水日課」は時間割の情報なので除く
+    const hint = noteText.match(/([月火水木金])曜?日課/);
+    // 行事：行事の欄（校内・校外）の文字を1つずつ候補にする。「水日課」「短縮日課」だけの文字は日課の情報なので除く
     const events = its
-      .filter(it => inBand(it) && it.x >= eventLeft && it.cx < noteRight && !/^[月火水木金土日]日課$/.test(it.s))
+      .filter(it => inBand(it) && it.x >= eventLeft && it.cx < noteRight && !/^(?:[月火水木金土日]曜?日課|短縮(?:日課)?|集会日課|特別短縮(?:日課)?)+$/.test(it.s))
       .sort((p, q) => (Math.abs(p.y - q.y) < 3 ? p.x - q.x : p.y - q.y))
       .map(it => weeklyReportEventText(it.str))
       .filter(Boolean);
@@ -165,7 +173,8 @@ const parseWeeklyReportPage = (items, opts = {}) => {
       dayIdx,
       weekdayOk: dayIdx === a.wd,
       note: noteText,
-      scheduleType: weeklyReportScheduleType(noteText),
+      // 時間割欄が「テスト」ばかりの日はテスト日課
+      scheduleType: weeklyReportScheduleType(noteText) || (Object.values(grades).flat().filter(x => x && x.text === 'テスト').length >= Math.max(2, Object.values(grades).flat().filter(Boolean).length / 2) ? 'test' : null),
       routineHint: hint ? WR_DAYS.indexOf(hint[1]) : null,
       grades,
       hasTimetable: Object.values(grades).some(r => r.some(Boolean)),

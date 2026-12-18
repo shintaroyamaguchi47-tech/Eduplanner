@@ -5151,13 +5151,16 @@
         });
         return slots;
       };
-      // 曜日課（朝・昼休・放課後の欄と、日の見出しに使う）：週報の「水日課」の記載、なければ時間割でいちばん多い曜日
+      // 曜日課（朝・昼休・放課後の欄と、日の見出しに使う）：時間割欄でいちばん多い曜日。
+      // 時間割欄から決まらないときだけ、行事欄の「水日課」「木曜日課」の記載を使う
+      // （月報では行事欄の記載と時間割欄が食い違うことがあるので、時限ごとの時間割欄を優先する）
       const weeklyReportRoutineOf = (day, slots) => {
-        if (Number.isInteger(day.routineHint) && day.routineHint >= 0) return day.routineHint;
         const counts = {};
         Object.values(slots).forEach(v => { const m = /^(\d)-p/.exec(v || ''); if (m) counts[m[1]] = (counts[m[1]] || 0) + 1; });
         const top = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
-        return top ? Number(top[0]) : dayIdxOf(day.date);
+        if (top) return Number(top[0]);
+        if (Number.isInteger(day.routineHint) && day.routineHint >= 0) return day.routineHint;
+        return dayIdxOf(day.date);
       };
       // 年間予定（週案の行事欄）にもう同じ行がある行事
       const isEventRegistered = (date, text) => getMergedYearlyEventText(date).split('\n').map(x => x.trim()).includes((text || '').trim());
@@ -6475,8 +6478,8 @@
                             <button onClick={() => setShowAiImport(true)} className="action-btn text-[10px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2.5 py-1.5 rounded-lg hover:bg-indigo-100 transition-colors flex items-center gap-1 whitespace-nowrap" title="AIチャットで読み取った月報・週報のデータを貼り付けて取り込み">
                               📋 予定取込
                             </button>
-                            <button onClick={() => setShowWeeklyReport(true)} className="action-btn text-[10px] font-bold text-teal-700 bg-teal-50 border border-teal-200 px-2.5 py-1.5 rounded-lg hover:bg-teal-100 transition-colors flex items-center gap-1 whitespace-nowrap" title="週報のPDFから、各日にどの曜日の何限を行うかを読み取って授業コマを登録">
-                              📄 週報PDF
+                            <button onClick={() => setShowWeeklyReport(true)} className="action-btn text-[10px] font-bold text-teal-700 bg-teal-50 border border-teal-200 px-2.5 py-1.5 rounded-lg hover:bg-teal-100 transition-colors flex items-center gap-1 whitespace-nowrap" title="週報・月報のPDFから、各日にどの曜日の何限を行うかと行事を読み取って登録">
+                              📄 週報・月報PDF
                             </button>
                           </div>
                         )}
@@ -6491,7 +6494,7 @@
                           </>
                         )}
                         {isMobile && (
-                          <button onClick={() => setShowWeeklyReport(true)} className="text-[10px] font-bold text-teal-700 bg-teal-50 border border-teal-200 px-2 py-1.5 rounded-lg transition-colors shrink-0 whitespace-nowrap" title="週報PDFから時間割を登録">
+                          <button onClick={() => setShowWeeklyReport(true)} className="text-[10px] font-bold text-teal-700 bg-teal-50 border border-teal-200 px-2 py-1.5 rounded-lg transition-colors shrink-0 whitespace-nowrap" title="週報・月報PDFから時間割・行事を登録">
                             📄 週報
                           </button>
                         )}
@@ -7917,14 +7920,14 @@
             <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm z-[100] flex items-center justify-center p-3" onClick={closeWeeklyReport}>
               <div className="bg-white dark:bg-slate-800 rounded-2xl shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden" onClick={(e) => e.stopPropagation()}>
                 <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700 flex justify-between items-center bg-slate-50 dark:bg-slate-900/60 shrink-0">
-                  <span className="font-black text-slate-800 dark:text-slate-100">📄 週報PDFから時間割・行事を登録</span>
+                  <span className="font-black text-slate-800 dark:text-slate-100">📄 週報・月報PDFから時間割・行事を登録</span>
                   <button onClick={closeWeeklyReport} className="text-slate-400 hover:text-slate-600 text-2xl font-black">&times;</button>
                 </div>
                 <div className="p-5 overflow-y-auto space-y-4">
-                  <p className="text-xs font-bold text-slate-600 dark:text-slate-300">週報のPDFを選ぶと、右側の「時間割」欄（「水1」「金4」「美化」など）を読み取り、各日の各時限に<b>どの曜日の何限の授業を行うか</b>を週案に登録します。授業は基本時間割の教科で入り、単元計画があれば続きの単元も入れ直します。</p>
+                  <p className="text-xs font-bold text-slate-600 dark:text-slate-300">週報または月報（行事予定表）のPDFを選ぶと、右側の「時間割」欄（「水1」「金4」「美化」など）を読み取り、各日の各時限に<b>どの曜日の何限の授業を行うか</b>を週案に登録します。授業は基本時間割の教科で入り、単元計画があれば続きの単元も入れ直します。</p>
                   <div className="flex flex-wrap items-center gap-2">
                     <label className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl font-black text-sm shadow-md cursor-pointer transition-colors ${weeklyReportBusy ? 'bg-slate-300 text-slate-600' : 'bg-teal-600 text-white hover:bg-teal-700'}`}>
-                      {weeklyReportBusy ? '⏳ 読み取り中…' : (weeklyReport ? '📂 別のPDFを選ぶ' : '📂 週報PDFを選ぶ')}
+                      {weeklyReportBusy ? '⏳ 読み取り中…' : (weeklyReport ? '📂 別のPDFを選ぶ' : '📂 週報・月報PDFを選ぶ')}
                       <input type="file" accept="application/pdf,.pdf" className="hidden" disabled={weeklyReportBusy} onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; onWeeklyReportFile(f); }} />
                     </label>
                     {weeklyReport && <span className="text-xs font-bold text-slate-500 dark:text-slate-400 truncate max-w-[16rem]">{weeklyReport.fileName}</span>}
@@ -7947,6 +7950,8 @@
                           {weeklyReport.days.map((day, di) => {
                             const [, mm, dd] = day.date.split('-').map(Number);
                             const wd = DAYS[day.dayIdx];
+                            // 月報（1か月分）では、時間割のない日（土日・休業日）は表の下にまとめて書く
+                            if (!day.hasTimetable && weeklyReport.days.length > 10) return null;
                             if (!day.hasTimetable) return (
                               <tr key={day.date} className="border-t border-slate-100 dark:border-slate-700 text-slate-400">
                                 <td></td><td className="p-1.5 whitespace-nowrap">{mm}/{dd}（{wd}）</td><td colSpan={7} className="p-1.5">時間割なし（登録しません）</td>
@@ -7961,6 +7966,7 @@
                                 <td className="p-1.5 whitespace-nowrap">{mm}/{dd}（{wd}）{!day.weekdayOk && <span className="text-rose-600" title="日付と曜日が合いません">⚠️</span>}</td>
                                 <td className="p-1.5 text-center whitespace-nowrap">
                                   <div className="text-indigo-700 dark:text-indigo-300">{DAYS[routine]}曜日課</div>
+                                  {Number.isInteger(day.routineHint) && day.routineHint !== routine && <div className="text-[10px] text-rose-600" title="行事欄の記載と時間割欄が食い違っています。時間割欄のとおりに登録します">⚠️行事欄は{DAYS[day.routineHint]}曜日課</div>}
                                   {day.scheduleType && <div className={`inline-block mt-0.5 px-1 rounded border text-[10px] ${SCHEDULE_TYPES[day.scheduleType].color}`}>{SCHEDULE_TYPES[day.scheduleType].label}</div>}
                                 </td>
                                 {PERIOD_IDS.map(pid => {
@@ -7979,6 +7985,11 @@
                               </tr>
                             );
                           })}
+                          {weeklyReport.days.length > 10 && weeklyReport.days.some(d => !d.hasTimetable) && (
+                            <tr className="border-t border-slate-100 dark:border-slate-700 text-slate-400">
+                              <td></td><td colSpan={8} className="p-1.5">時間割のない日（{weeklyReport.days.filter(d => !d.hasTimetable).map(d => `${Number(d.date.slice(8))}日`).join('・')}）は登録しません</td>
+                            </tr>
+                          )}
                         </tbody>
                       </table>
                     </div>
