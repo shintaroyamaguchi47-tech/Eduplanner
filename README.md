@@ -10,7 +10,7 @@
 | 現場 | 授業中に見やすい大きな表示（いまのコマ・次のコマ・TODO） |
 | 年間 | 年間行事予定の入力。行事名から休業日・短縮日課などを推定 |
 | 月間 | 月カレンダー。時刻つきの予定も入力できる |
-| 週案 | 基本時間割をもとにした週ごとの授業記録・行事・メモ |
+| 週案 | 基本時間割をもとにした週ごとの授業記録・行事・メモ。「📄 週報・月報」で週報・月報のPDF（写真はAIチャット経由）から時間割欄（「水1」「金4」「美化」など）と行事を読み取り、各日の授業コマ・行事を登録できる |
 | 週予定 | 1週間のタイムライン表示 |
 | 単元計画 | 単元と時数を登録し、週案のコマへ続きを自動で入れる |
 | ノート | 書式・画像・手書きメモつきのノート |
@@ -25,6 +25,8 @@
 index.html            アプリ本体（編集元）。React + JSX を1枚にまとめている
 src/calendar.js       祝日・年度・日付の計算（画面に依存しない関数）
 src/sanitize.js       ノート・メモの HTML を画面に戻す前の無害化
+src/merge.js          クラウドとの突き合わせ・保存する差分の計算
+src/weekly-report.js  週報PDFの時間割欄の読み取り（pdf.js が取り出した文字の位置から）
 scripts/build.mjs     公開用ビルド（dist/ を作る）
 tests/                src/ の単体テスト（node:test）
 firestore.rules       Firestore のセキュリティルール
@@ -36,6 +38,7 @@ vercel.json           Vercel のビルド設定とキャッシュ設定
 - JSX を事前に変換して `/assets/app.<hash>.js` にする（Babel standalone は不要になる）
 - 使っている Tailwind クラスだけの CSS を作る
 - React / ReactDOM と `src/*.js` を同じサーバーから配る
+- 週報PDFの読み取りに使う pdf.js（`pdfjs-dist`）も `/assets/pdfjs-<版>/` から配る（使うときだけ読み込む）
 
 `src/*.js` は通常の `<script>` で読み込んでおり、そのトップレベルの `const`（`getHolidayName`・`sanitizeHtml` など）はアプリ本体からそのまま使えます。
 

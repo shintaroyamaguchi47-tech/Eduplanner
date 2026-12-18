@@ -78,31 +78,43 @@ const mergeThreeWay = (base, mine, theirs) => {
 // 以前は保存のたびに年間予定・週案をまるごと送っていたため、他の端末の変更をまだ受け取っていない端末が
 // 何か1つ編集すると、他の端末で入れた予定まで古い内容で上書きしてしまっていた。
 // 保存は setDoc(..., { merge: true }) で行うので、送らなかった所はクラウド側の内容がそのまま残る。
-// （merge: true の保存はもともと項目を消さないので、ここでも消した項目を送ることはしない）
-const mergeSavePatch = (base, next) => {
+// merge: true の保存は項目を消さないので、消した項目は送らないとクラウドに残り、受信し直したときに戻ってしまう。
+// opts.prev（この編集のもとになった手元の内容）と opts.deleteValue（Firestore の deleteField()）を渡すと、
+// 「この編集で消した項目」＝ prev にも base にもあって next にない項目だけを deleteValue にして送る。
+// 他の端末で足されてまだ手元に届いていない項目は prev にないので消さない。
+const mergeSavePatch = (base, next, opts = {}) => {
   if (!mergeIsPlainObject(base) || !mergeIsPlainObject(next)) return next;
+  const { prev, deleteValue } = opts;
+  const canDelete = deleteValue !== undefined && mergeIsPlainObject(prev);
   const out = {};
   Object.keys(next).forEach(k => {
     const n = next[k], b = base[k];
     if (mergeSame(n, b)) return;
     // 空の {} は merge: true でもその項目を {} に置き換えるので、そのまま送る（これまでと同じ動き）
-    if (mergeIsPlainObject(n) && mergeIsPlainObject(b) && Object.keys(n).length) {
-      const sub = mergeSavePatch(b, n);
+    // もとの内容がわかるときは、空になった {} も項目ごとの削除にして送る（他の端末の項目まで消さないように）
+    if (mergeIsPlainObject(n) && mergeIsPlainObject(b) && (Object.keys(n).length || (canDelete && mergeIsPlainObject(prev[k])))) {
+      const sub = mergeSavePatch(b, n, { prev: canDelete ? prev[k] : undefined, deleteValue });
       if (Object.keys(sub).length) out[k] = sub;
       return;
     }
     out[k] = n;
   });
+  if (canDelete) {
+    Object.keys(prev).forEach(k => {
+      if (!(k in next) && k in base) out[k] = deleteValue;
+    });
+  }
   return out;
 };
 
 // mergeSavePatch で作った差分をクラウドへ送り終えたあと、手元の「クラウドの内容」に当てはめる
-const mergeApplyPatch = (base, patch) => {
+const mergeApplyPatch = (base, patch, deleteValue) => {
   if (!mergeIsPlainObject(base) || !mergeIsPlainObject(patch)) return patch;
   const out = { ...base };
   Object.keys(patch).forEach(k => {
     const p = patch[k];
-    out[k] = mergeIsPlainObject(p) && Object.keys(p).length && mergeIsPlainObject(out[k]) ? mergeApplyPatch(out[k], p) : p;
+    if (deleteValue !== undefined && p === deleteValue) { delete out[k]; return; }
+    out[k] = mergeIsPlainObject(p) && Object.keys(p).length && mergeIsPlainObject(out[k]) ? mergeApplyPatch(out[k], p, deleteValue) : p;
   });
   return out;
 };

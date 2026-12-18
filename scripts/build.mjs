@@ -3,7 +3,7 @@
 // ・Tailwind CDN の代わりに、使っているクラスだけのCSSを作って同じサーバーから配る
 // ・React / ReactDOM も unpkg ではなく同じサーバーから配る
 // 学校のフィルタで CDN が止められても開けるようにし、起動も速くするため。
-import { readFileSync, writeFileSync, mkdirSync, rmSync, copyFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, rmSync, copyFileSync, cpSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -33,7 +33,19 @@ const open = '<script type="text/babel">';
 const start = html.indexOf(open);
 if (start < 0 || html.indexOf(open, start + 1) >= 0) throw new Error('<script type="text/babel"> がちょうど1つ必要です');
 const end = html.indexOf('</script>', start);
-const source = html.slice(start + open.length, end);
+let source = html.slice(start + open.length, end);
+
+// 週報PDFの読み取りに使う pdf.js（使うときだけ読み込む）も同じサーバーから配る。
+// ワーカーと文字コード表（cmaps）も読むので、バージョン名のフォルダごと置く
+{
+  const pdfjsDir = dirname(require.resolve('pdfjs-dist/package.json'));
+  const { version } = JSON.parse(readFileSync(join(pdfjsDir, 'package.json'), 'utf8'));
+  const outDir = join(assets, `pdfjs-${version}`);
+  mkdirSync(join(outDir, 'build'), { recursive: true });
+  for (const f of ['pdf.min.js', 'pdf.worker.min.js']) copyFileSync(join(pdfjsDir, 'build', f), join(outDir, 'build', f));
+  cpSync(join(pdfjsDir, 'cmaps'), join(outDir, 'cmaps'), { recursive: true });
+  source = replaceOnce(source, `https://unpkg.com/pdfjs-dist@${version}/`, `/assets/pdfjs-${version}/`, 'pdf.js');
+}
 const { code } = babel.transformSync(source, {
   babelrc: false, configFile: false, sourceType: 'script',
   presets: [[require.resolve('@babel/preset-react'), { runtime: 'classic' }]],
@@ -44,7 +56,7 @@ writeFileSync(join(assets, appName), code);
 html = html.slice(0, start) + `<script src="/assets/${appName}"></script>` + html.slice(end + '</script>'.length);
 
 // 1b) src/ の素の JS（JSX なし）はそのまま /assets/ にハッシュ付きで置く
-for (const name of ['calendar', 'sanitize', 'merge']) {
+for (const name of ['calendar', 'sanitize', 'merge', 'weekly-report']) {
   const buf = readFileSync(join(root, 'src', `${name}.js`));
   const out = `${name}.${hash(buf)}.js`;
   writeFileSync(join(assets, out), buf);

@@ -91,3 +91,28 @@ test('時間のかかる同期の結果は、書き換えた所だけを最新�
   // 1段のとき：週案のコマ単位
   assert.deepEqual(carry({ a: 1, b: 2, c: 3 }, { a: 1, c: 3 }, { a: 9 }, 1), { a: 9, b: 2 });
 });
+
+test('この編集で消した項目（日課の振替のリセットなど）は、削除の印にして送る', () => {
+  const DEL = { deleteField: true };
+  const savePatch = (b, n, prev) => load('mergeSavePatch')(b, n, { prev, deleteValue: DEL });
+  const base = { weeklySettings: { '2026-12-21': { type: 'normal', routine: 4, slots: { p1: '4-p1' } }, '2026-12-22': { type: 'short' } }, weeklyData: { '2026-12-21-p1': { subject: '31社会' }, '2026-12-23-p1': { subject: 'iPadで入れた' } } };
+  // この端末はまだ 12/23 の iPad の入力を受け取っていない
+  const prev = { weeklySettings: { '2026-12-21': { type: 'normal', routine: 4, slots: { p1: '4-p1' } }, '2026-12-22': { type: 'short' } }, weeklyData: { '2026-12-21-p1': { subject: '31社会' } } };
+  // リセットで、12/21 の routine と slots、1限の振替のコマ、12/22 の設定を消した
+  const next = { weeklySettings: { '2026-12-21': { type: 'normal' } }, weeklyData: {} };
+  const out = savePatch(base, next, prev);
+  assert.equal(out.weeklySettings['2026-12-21'].routine, DEL);
+  assert.equal(out.weeklySettings['2026-12-21'].slots, DEL);
+  assert.equal(out.weeklySettings['2026-12-22'], DEL);
+  assert.equal(out.weeklyData['2026-12-21-p1'], DEL);
+  // 手元に届いていない他の端末の入力は消さない
+  assert.equal('2026-12-23-p1' in out.weeklyData, false);
+  // 当てはめると、消した項目がなくなる
+  const applied = plain(load('mergeApplyPatch')(base, out, DEL));
+  assert.deepEqual(applied, { weeklySettings: { '2026-12-21': { type: 'normal' } }, weeklyData: { '2026-12-23-p1': { subject: 'iPadで入れた' } } });
+});
+
+test('もとの内容（prev）を渡さないときは、これまでどおり何も消さない', () => {
+  const out = patch({ a: { x: 1, y: 2 } }, { a: { x: 1 } });
+  assert.deepEqual(out, {});
+});
