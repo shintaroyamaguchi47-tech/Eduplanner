@@ -49,6 +49,19 @@ const weeklyReportEventText = (raw) => {
   return `${hm(m[1], m[2])}${m[3] ? `-${hm(m[3], m[4])}` : ''} ${m[5].trim()}`;
 };
 
+// 日の欄の記載と時間割から日課の種類を決める。時間割欄が「テスト」ばかりの日はテスト日課
+const weeklyReportDayType = (note, grades) => {
+  const t = weeklyReportScheduleType(note);
+  if (t) return t;
+  const all = Object.values(grades || {}).flat();
+  const tests = all.filter(x => x && x.text === 'テスト').length;
+  return tests >= Math.max(2, all.filter(Boolean).length / 2) ? 'test' : null;
+};
+const weeklyReportRoutineHint = (note) => {
+  const m = wrNorm(note).match(/([月火水木金])曜?日課/);
+  return m ? WR_DAYS.indexOf(m[1]) : null;
+};
+
 const wrMedian = (arr) => { const a = [...arr].sort((p, q) => p - q); return a.length ? a[Math.floor(a.length / 2)] : 0; };
 const wrPad = (n) => String(n).padStart(2, '0');
 
@@ -159,7 +172,6 @@ const parseWeeklyReportPage = (items, opts = {}) => {
       });
 
     const noteText = its.filter(it => inBand(it) && it.cx < tableLeft - pitch * 1.5).sort((p, q) => (p.y - q.y) || (p.x - q.x)).map(it => it.s).join('');
-    const hint = noteText.match(/([月火水木金])曜?日課/);
     // 行事：行事の欄（校内・校外）の文字を1つずつ候補にする。「水日課」「短縮日課」だけの文字は日課の情報なので除く
     const events = its
       .filter(it => inBand(it) && it.x >= eventLeft && it.cx < noteRight && !/^(?:[月火水木金土日]曜?日課|短縮(?:日課)?|集会日課|特別短縮(?:日課)?)+$/.test(it.s))
@@ -173,9 +185,8 @@ const parseWeeklyReportPage = (items, opts = {}) => {
       dayIdx,
       weekdayOk: dayIdx === a.wd,
       note: noteText,
-      // 時間割欄が「テスト」ばかりの日はテスト日課
-      scheduleType: weeklyReportScheduleType(noteText) || (Object.values(grades).flat().filter(x => x && x.text === 'テスト').length >= Math.max(2, Object.values(grades).flat().filter(Boolean).length / 2) ? 'test' : null),
-      routineHint: hint ? WR_DAYS.indexOf(hint[1]) : null,
+      scheduleType: weeklyReportDayType(noteText, grades),
+      routineHint: weeklyReportRoutineHint(noteText),
       grades,
       hasTimetable: Object.values(grades).some(r => r.some(Boolean)),
       events,
@@ -242,3 +253,69 @@ const resolveWeeklyReportSlots = (grades, subjectAt, myGrade = null) => {
   }
   return result;
 };
+
+// ===== 写真から：AIチャットに週報・月報の写真を読ませ、返ってきた JSON を PDF と同じ形にする =====
+// 期待する形：
+// {"days":[{"date":"YYYY-MM-DD","note":"水日課 集会日課","grades":{"1":["水1","水2","","","",""],...}}],
+//  "events":[{"date":"YYYY-MM-DD","text":"15:10 職員会議"}]}
+// 戻り値は parseWeeklyReportPages と同じ { days, events, warnings }。読めないときは Error を投げる
+const weeklyReportFromAiText = (raw) => {
+  let s = String(raw || '').trim();
+  if (!s) throw new Error('AIチャットの返答を貼り付けてください');
+  const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/);
+  if (fence) s = fence[1].trim();
+  const start = s.indexOf('{'), end = s.lastIndexOf('}');
+  if (start < 0 || end <= start) throw new Error('JSONデータが見つかりませんでした。AIの返答全体をそのまま貼り付けてください');
+  let data;
+  try { data = JSON.parse(s.slice(start, end + 1)); }
+  catch (e) { throw new Error('データの形式を読み取れませんでした。AIに「JSON形式だけで出力して」と伝え直してください'); }
+  const isDate = (d) => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d) && !Number.isNaN(new Date(`${d}T00:00:00`).getTime());
+  const warnings = [];
+  const days = [];
+  (Array.isArray(data.days) ? data.days : []).forEach(d => {
+    if (!d || !isDate(d.date) || days.some(x => x.date === d.date)) return;
+    const grades = {};
+    Object.entries(d.grades && typeof d.grades === 'object' ? d.grades : {}).forEach(([g, row]) => {
+      const gk = wrNorm(g).replace(/年$/, '');
+      if (!/^[1-9]$/.test(gk) || !Array.isArray(row)) return;
+      grades[gk] = [0, 1, 2, 3, 4, 5].map(i => parseWeeklyReportSlot(row[i] == null ? '' : String(row[i])));
+    });
+    const note = typeof d.note === 'string' ? d.note : '';
+    const dt = new Date(`${d.date}T00:00:00`);
+    days.push({
+      date: d.date,
+      dayIdx: (dt.getDay() + 6) % 7,
+      weekdayOk: true,
+      note,
+      scheduleType: weeklyReportDayType(note, grades),
+      routineHint: weeklyReportRoutineHint(note),
+      grades,
+      hasTimetable: Object.values(grades).some(r => r.some(Boolean)),
+      events: [],
+    });
+  });
+  const events = [];
+  (Array.isArray(data.events) ? data.events : []).forEach(e => {
+    if (!e || !isDate(e.date)) return;
+    const text = weeklyReportEventText(e.text || e.title || '');
+    if (text && !events.some(x => x.date === e.date && x.text === text)) events.push({ date: e.date, text, next: false });
+  });
+  days.sort((a, b) => a.date.localeCompare(b.date));
+  events.sort((a, b) => a.date.localeCompare(b.date));
+  if (!days.some(d => d.hasTimetable) && !events.length) throw new Error('取り込める時間割・行事がデータに含まれていませんでした');
+  if (!days.some(d => d.hasTimetable)) warnings.push('時間割欄が読み取れていません。写真に時間割欄が写っているか確認してください');
+  return { days, events, warnings };
+};
+
+// AIチャットに写真と一緒に渡すプロンプト。today は 'YYYY-MM-DD'
+const weeklyReportAiPrompt = (today) => `この画像は日本の中学校の「週報」または「月行事予定表（月報）」です。表を読み取り、次のJSON形式だけを出力してください（説明文は不要です）。
+
+{"days":[{"date":"YYYY-MM-DD","note":"日課の記載","grades":{"1":["水1","水2","水3","水4","水5",""],"2":[...],"3":[...]}}],"events":[{"date":"YYYY-MM-DD","text":"行事名"}]}
+
+- days：表の右側の「時間割」欄。日ごと・学年ごとに、1〜6限のマスの文字をそのまま6個の配列で入れる
+  - 「水1」「金4」のような曜日＋数字、「美化」「学活」「総木」「道」「テスト」「集会」などの文字は、書いてあるとおりに入れる
+  - 空欄は "" にする。時間割欄が全部空の日（土日・休業日など）は入れなくてよい
+- note：その日の欄に書かれている日課の記載（「水日課」「木曜日課」「集会日課」「短縮日課」「①②短縮」など）。なければ ""
+- events：「校内行事」「校外行事」「次週の予定」の欄の行事・会議を、1つずつ日付つきで入れる。時刻があれば「15:10 職員会議」のように先頭に書く。日課の記載（「水日課」など）は入れない
+- 今日は${today}です。年の記載がない場合は、学校の年度（4月〜翌3月）で最も自然な年にする。「令和8年度」は2026年4月〜2027年3月
+- 判読できない文字は推測せず "" にする`;

@@ -1622,6 +1622,8 @@
       const [weeklyReport, setWeeklyReport] = useState(null); // { fileName, days:[...+checked], warnings }
       const [weeklyReportBusy, setWeeklyReportBusy] = useState(false);
       const [weeklyReportError, setWeeklyReportError] = useState('');
+      const [weeklyReportMode, setWeeklyReportMode] = useState('pdf'); // 'pdf' | 'photo'（写真をAIチャットに読ませる）
+      const [weeklyReportAiText, setWeeklyReportAiText] = useState('');
       const [weeklyReportGrade, setWeeklyReportGrade] = useState(() => { try { return localStorage.getItem('ep_weeklyReportGrade') || ''; } catch (e) { return ''; } });
       const savedRangeRef = useRef(null);
 
@@ -5124,15 +5126,38 @@
       };
 
       // ===== 週報PDFから時間割（どの曜日の何限を行うか）を取り込む =====
-      const closeWeeklyReport = () => { setShowWeeklyReport(false); setWeeklyReport(null); setWeeklyReportError(''); setWeeklyReportBusy(false); };
+      const closeWeeklyReport = () => { setShowWeeklyReport(false); setWeeklyReport(null); setWeeklyReportError(''); setWeeklyReportBusy(false); setWeeklyReportAiText(''); };
+      const toWeeklyReportState = (r, fileName) => ({ fileName, warnings: r.warnings, days: r.days.map(d => ({ ...d, checked: d.hasTimetable })), events: r.events.map(e => ({ ...e, checked: false })) });
+      // 写真から：AIチャットに写真とプロンプトを渡し、返ってきた JSON を貼り付けてもらう（src/weekly-report.js）
+      const copyWeeklyReportPrompt = async () => {
+        const text = weeklyReportAiPrompt(formatDate(getJSTDate()));
+        const done = () => showToast('📋 プロンプトをコピーしました。AIチャットに週報・月報の写真と一緒に貼り付けてください');
+        try { await navigator.clipboard.writeText(text); done(); }
+        catch (e) {
+          try {
+            const ta = document.createElement('textarea');
+            ta.value = text; document.body.appendChild(ta); ta.select();
+            document.execCommand('copy'); document.body.removeChild(ta); done();
+          } catch (e2) { showToast('⚠️ コピーできませんでした。手動で選択してコピーしてください'); }
+        }
+      };
+      const readWeeklyReportAiText = () => {
+        setWeeklyReportError('');
+        try {
+          setWeeklyReport(toWeeklyReportState(weeklyReportFromAiText(weeklyReportAiText), '写真（AIチャットで読み取り）'));
+        } catch (err) {
+          setWeeklyReport(null);
+          setWeeklyReportError(err?.message || '読み取りに失敗しました');
+        }
+      };
       const onWeeklyReportFile = async (file) => {
         if (!file) return;
         setWeeklyReportError(''); setWeeklyReport(null); setWeeklyReportBusy(true);
         try {
           const r = await readWeeklyReportPdf(file, formatDate(getJSTDate()));
           if (!r.days.some(d => d.hasTimetable) && !r.events.length) throw new Error(r.warnings[0] || 'このPDFからは時間割欄を読み取れませんでした（文字の入っていない画像だけのPDFは読めません）');
-          // 行事は自分に関係するものだけを選んでもらうので、最初はどれも選ばない
-          setWeeklyReport({ fileName: file.name, warnings: r.warnings, days: r.days.map(d => ({ ...d, checked: d.hasTimetable })), events: r.events.map(e => ({ ...e, checked: false })) });
+          // 行事は自分に関係するものだけを選んでもらうので、最初はどれも選ばない（toWeeklyReportState）
+          setWeeklyReport(toWeeklyReportState(r, file.name));
         } catch (err) {
           setWeeklyReportError(err?.message || 'PDFを読み取れませんでした');
         } finally {
@@ -6478,8 +6503,8 @@
                             <button onClick={() => setShowAiImport(true)} className="action-btn text-[10px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2.5 py-1.5 rounded-lg hover:bg-indigo-100 transition-colors flex items-center gap-1 whitespace-nowrap" title="AIチャットで読み取った月報・週報のデータを貼り付けて取り込み">
                               📋 予定取込
                             </button>
-                            <button onClick={() => setShowWeeklyReport(true)} className="action-btn text-[10px] font-bold text-teal-700 bg-teal-50 border border-teal-200 px-2.5 py-1.5 rounded-lg hover:bg-teal-100 transition-colors flex items-center gap-1 whitespace-nowrap" title="週報・月報のPDFから、各日にどの曜日の何限を行うかと行事を読み取って登録">
-                              📄 週報・月報PDF
+                            <button onClick={() => setShowWeeklyReport(true)} className="action-btn text-[10px] font-bold text-teal-700 bg-teal-50 border border-teal-200 px-2.5 py-1.5 rounded-lg hover:bg-teal-100 transition-colors flex items-center gap-1 whitespace-nowrap" title="週報・月報のPDFや写真から、各日にどの曜日の何限を行うかと行事を読み取って登録">
+                              📄 週報・月報
                             </button>
                           </div>
                         )}
@@ -6494,7 +6519,7 @@
                           </>
                         )}
                         {isMobile && (
-                          <button onClick={() => setShowWeeklyReport(true)} className="text-[10px] font-bold text-teal-700 bg-teal-50 border border-teal-200 px-2 py-1.5 rounded-lg transition-colors shrink-0 whitespace-nowrap" title="週報・月報PDFから時間割・行事を登録">
+                          <button onClick={() => setShowWeeklyReport(true)} className="text-[10px] font-bold text-teal-700 bg-teal-50 border border-teal-200 px-2 py-1.5 rounded-lg transition-colors shrink-0 whitespace-nowrap" title="週報・月報のPDF・写真から時間割・行事を登録">
                             📄 週報
                           </button>
                         )}
@@ -7920,16 +7945,44 @@
             <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm z-[100] flex items-center justify-center p-3" onClick={closeWeeklyReport}>
               <div className="bg-white dark:bg-slate-800 rounded-2xl shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden" onClick={(e) => e.stopPropagation()}>
                 <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700 flex justify-between items-center bg-slate-50 dark:bg-slate-900/60 shrink-0">
-                  <span className="font-black text-slate-800 dark:text-slate-100">📄 週報・月報PDFから時間割・行事を登録</span>
+                  <span className="font-black text-slate-800 dark:text-slate-100">📄 週報・月報から時間割・行事を登録</span>
                   <button onClick={closeWeeklyReport} className="text-slate-400 hover:text-slate-600 text-2xl font-black">&times;</button>
                 </div>
                 <div className="p-5 overflow-y-auto space-y-4">
-                  <p className="text-xs font-bold text-slate-600 dark:text-slate-300">週報または月報（行事予定表）のPDFを選ぶと、右側の「時間割」欄（「水1」「金4」「美化」など）を読み取り、各日の各時限に<b>どの曜日の何限の授業を行うか</b>を週案に登録します。授業は基本時間割の教科で入り、単元計画があれば続きの単元も入れ直します。</p>
+                  <p className="text-xs font-bold text-slate-600 dark:text-slate-300">週報または月報（行事予定表）の右側の「時間割」欄（「水1」「金4」「美化」など）を読み取り、各日の各時限に<b>どの曜日の何限の授業を行うか</b>を週案に登録します。授業は基本時間割の教科で入り、単元計画があれば続きの単元も入れ直します。行事欄からは、自分に関係するものだけを選んで登録できます。</p>
+                  <div className="flex rounded-xl border border-slate-200 dark:border-slate-600 p-0.5 bg-slate-50 dark:bg-slate-900/60 text-xs font-black">
+                    {[['pdf', '📄 PDFから', '学校から配られたPDF（正確）'], ['photo', '📷 写真から', '紙の写真・スクショ（AIチャットで読み取り）']].map(([m, label, sub]) => (
+                      <button key={m} onClick={() => { setWeeklyReportMode(m); setWeeklyReport(null); setWeeklyReportError(''); }}
+                        className={`flex-1 rounded-lg px-3 py-1.5 transition-colors ${weeklyReportMode === m ? 'bg-white dark:bg-slate-700 text-teal-700 dark:text-teal-300 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}>
+                        {label}<span className="hidden sm:inline font-bold text-[10px] text-slate-400 ml-1.5">{sub}</span>
+                      </button>
+                    ))}
+                  </div>
+                  {weeklyReportMode === 'photo' && !weeklyReport && (
+                    <div className="space-y-2">
+                      <div className="text-xs font-bold text-slate-600 dark:text-slate-300 space-y-1.5">
+                        <p><span className="inline-block w-5 h-5 bg-teal-600 text-white rounded-full text-center font-black mr-1">1</span>下のプロンプトをコピーする</p>
+                        <p><span className="inline-block w-5 h-5 bg-teal-600 text-white rounded-full text-center font-black mr-1">2</span>Claude などのAIチャットに、<b>週報・月報の写真と一緒に</b>貼り付けて送る（時間割欄の字が読めるくらい大きく写す）</p>
+                        <p><span className="inline-block w-5 h-5 bg-teal-600 text-white rounded-full text-center font-black mr-1">3</span>AIの返答をそのまま下の欄に貼り付けて「読み取る」を押す</p>
+                      </div>
+                      <div className="relative">
+                        <pre className="text-[10px] font-mono text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 rounded-xl p-3 pr-20 max-h-28 overflow-y-auto whitespace-pre-wrap">{weeklyReportAiPrompt(formatDate(getJSTDate()))}</pre>
+                        <button onClick={copyWeeklyReportPrompt} className="absolute top-2 right-2 bg-teal-600 text-white px-3 py-1.5 rounded-lg text-[10px] font-black shadow-md hover:bg-teal-700 transition-colors active:scale-95">📋 コピー</button>
+                      </div>
+                      <textarea value={weeklyReportAiText} onChange={(e) => setWeeklyReportAiText(e.target.value)} rows={4}
+                        placeholder={'AIチャットの返答をここに貼り付け…\n例: {"days":[{"date":"2026-12-21","note":"水日課","grades":{"1":["水1","水2","水3","水4","水5",""]}}],"events":[]}'}
+                        className="w-full border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900/60 dark:text-slate-100 rounded-xl px-3 py-2.5 text-xs font-mono outline-none focus:border-teal-400 resize-none" />
+                      <button disabled={!weeklyReportAiText.trim()} onClick={readWeeklyReportAiText} className="w-full bg-teal-600 text-white py-2.5 rounded-xl font-black shadow-md disabled:opacity-40 hover:bg-teal-700 transition-colors">🔍 読み取る</button>
+                    </div>
+                  )}
                   <div className="flex flex-wrap items-center gap-2">
-                    <label className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl font-black text-sm shadow-md cursor-pointer transition-colors ${weeklyReportBusy ? 'bg-slate-300 text-slate-600' : 'bg-teal-600 text-white hover:bg-teal-700'}`}>
+                    {weeklyReportMode === 'photo' && weeklyReport && (
+                      <button onClick={() => { setWeeklyReport(null); setWeeklyReportError(''); }} className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl font-black text-sm border border-slate-300 dark:border-slate-600 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors">← 貼り付けからやり直す</button>
+                    )}
+                    {weeklyReportMode === 'pdf' && <label className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl font-black text-sm shadow-md cursor-pointer transition-colors ${weeklyReportBusy ? 'bg-slate-300 text-slate-600' : 'bg-teal-600 text-white hover:bg-teal-700'}`}>
                       {weeklyReportBusy ? '⏳ 読み取り中…' : (weeklyReport ? '📂 別のPDFを選ぶ' : '📂 週報・月報PDFを選ぶ')}
                       <input type="file" accept="application/pdf,.pdf" className="hidden" disabled={weeklyReportBusy} onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; onWeeklyReportFile(f); }} />
-                    </label>
+                    </label>}
                     {weeklyReport && <span className="text-xs font-bold text-slate-500 dark:text-slate-400 truncate max-w-[16rem]">{weeklyReport.fileName}</span>}
                     <label className="ml-auto flex items-center gap-1.5 text-xs font-bold text-slate-600 dark:text-slate-300" title="学年ごとに時間割が違う日に、学年のない教科・活動（道徳・学活・美化など）をどの学年の行で入れるか">
                       所属学年
@@ -7939,6 +7992,7 @@
                     </label>
                   </div>
                   {weeklyReportError && <p className="text-xs font-bold text-rose-600 bg-rose-50 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-800 rounded-lg p-2.5">⚠️ {weeklyReportError}</p>}
+                  {weeklyReport && weeklyReportMode === 'photo' && <p className="text-xs font-bold text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-2">📷 写真からの読み取りは、AIが字を読み違えることがあります。日付と「水1」「金4」などを、写真と見比べてから登録してください。</p>}
                   {weeklyReport && weeklyReport.warnings.map((w, i) => <p key={i} className="text-xs font-bold text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-2">⚠️ {w}</p>)}
                   {weeklyReport && (
                     <div className="overflow-x-auto border border-slate-200 dark:border-slate-700 rounded-xl">

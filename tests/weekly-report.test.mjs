@@ -141,3 +141,32 @@ test('月報（「1月行事予定表」・隅に作成日あり）も同じ配�
   assert.deepEqual(days[0].grades['2'][5], { day: 1, period: 6 });
   assert.deepEqual(events.map(e => `${e.date} ${e.text}`), ['2027-01-19 15:35 分掌部会', '2027-01-19 職員打ち合わせ（書面）', '2027-01-20 学年部会']);
 });
+
+test('写真をAIチャットに読ませた返答（JSON）を、PDFと同じ形にする', () => {
+  const reply = '読み取りました。\n```json\n' + JSON.stringify({
+    days: [
+      { date: '2026-12-21', note: '水日課 集会日課', grades: { '1': ['水1', '水2', '水3', '水4', '水5', ''], '2年': ['水1', '水2', '水3', '水4', '水5'], '3': ['水1', '水2', '水3', '水4', '水5', null] } },
+      { date: '2026-12-23', note: '①②短縮', grades: { '1': ['金1', '金4', '美化', '学活', '', ''] } },
+      { date: '2027-01-08', note: '', grades: { '1': ['テスト', 'テスト', 'テスト', 'テスト', 'テスト', ''], '3': ['金1', '金2', '金3', '金4', '道', ''] } },
+      { date: 'あした', grades: {} },
+    ],
+    events: [{ date: '2026-12-21', text: '15：10第４回職員会議' }, { date: '2026-12-21', text: '15：10第４回職員会議' }, { date: '2026-12-22', title: '給食最終日' }, { date: '', text: 'x' }],
+  }) + '\n```';
+  const r = plain(load('weeklyReportFromAiText')(reply));
+  assert.deepEqual(r.warnings, []);
+  assert.deepEqual(r.days.map(d => [d.date, d.dayIdx, d.scheduleType, d.routineHint, d.hasTimetable]), [
+    ['2026-12-21', 0, 'assembly', 2, true], ['2026-12-23', 2, 'short', null, true], ['2027-01-08', 4, 'test', null, true],
+  ]);
+  assert.deepEqual(r.days[0].grades['2'][5], null);
+  assert.deepEqual(r.days[1].grades['1'][1], { day: 4, period: 4 });
+  assert.deepEqual(r.days[2].grades['3'][4], { text: '道徳' });
+  assert.deepEqual(r.events, [{ date: '2026-12-21', text: '15:10 第４回職員会議', next: false }, { date: '2026-12-22', text: '給食最終日', next: false }]);
+});
+
+test('AIの返答がJSONでないときは、どうすればよいかを返す', () => {
+  const f = load('weeklyReportFromAiText');
+  assert.throws(() => f(''), /貼り付けて/);
+  assert.throws(() => f('すみません、読めませんでした'), /JSONデータが見つかりません/);
+  assert.throws(() => f('{"days": [}'), /JSON形式だけで/);
+  assert.throws(() => f('{"days": [], "events": []}'), /含まれていません/);
+});
