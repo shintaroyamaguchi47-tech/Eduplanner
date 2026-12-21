@@ -1997,13 +1997,13 @@
           cd.setDate(cd.getDate() + i);
           const ds = formatDate(cd);
           const di = (cd.getDay() + 6) % 7;
-          const setting = getDaySetting(ds, di);
+          const setting = getDaySetting(ds, di, weeklySettings, true);
 
           // 土日・祝日も、その日に入れた予定（部活の試合・個人予定など）は登録する。
           // 休日は基本時間割の授業が空になる（getCellData）ので、自分で入れたコマだけが対象になる
           {
             for (const pid of periodIds) {
-              const data = getCellData(ds, pid, di);
+              const data = getCellData(ds, pid, di, true);
               if (!data.subject?.trim()) {
                 if (pid === 'afterschool' && data.events?.length > 0) {
                   data.events.forEach((ev, idx) => {
@@ -2015,10 +2015,10 @@
                 continue;
               }
               // まとめたコマ（1〜4限の行事など）は、始まりのコマの予定1件として登録する
-              const sp = getCellSpan(ds, pid, di);
+              const sp = getCellSpan(ds, pid, di, true);
               if (sp) {
                 if (pid !== sp.from) continue;
-                const last = getCellData(ds, sp.to, di);
+                const last = getCellData(ds, sp.to, di, true);
                 events.push({ key: `sched-${ds}-${pid}`, date: ds, subject: data.subject.trim(), memo: data.memo || '', startTime: data.startTime, endTime: last.endTime || data.endTime, manageMemo: true });
                 continue;
               }
@@ -2033,7 +2033,7 @@
           const eventOverride = weeklyData[`${ds}-event`];
           const eventSubject = setting.type === 'holiday'
             ? ((eventOverride && !eventOverride.useTemplate && eventOverride.subject) || '')
-            : (getCellData(ds, 'event', di).subject || '');
+            : (getCellData(ds, 'event', di, true).subject || '');
           eventSubject.split('\n').map(l => l.trim()).filter(Boolean)
             .filter(line => !yearlyLines.includes(line))
             .forEach((line, idx) => {
@@ -4149,7 +4149,7 @@
 
       const isYearlyHoliday = (ds, yData) => isHolidayEventText(getYearlyEventText(yData, ds));
 
-      const getDaySetting = (ds, di, ws = weeklySettings) => {
+      const getDaySetting = (ds, di, ws = weeklySettings, forSync = false) => {
         if (ws[ds]) return ws[ds];
         const vac = getVacationDaySetting(ds, di, vacations);
         if (vac) return vac;
@@ -4158,7 +4158,7 @@
         if (isYearlyHoliday(ds, yearlyData)) return {type:'holiday'};
         const inferred = getInferredDaySetting(yearlyData, ds);
         if (inferred) return inferred;
-        const daySettings = activeTab === 'template' ? activeTemplateSettings : getTemplateSettingsFor(ds);
+        const daySettings = (activeTab === 'template' && !forSync) ? activeTemplateSettings : getTemplateSettingsFor(ds);
         return daySettings[di] || DEFAULT_TEMPLATE_SETTINGS[di];
       };
       // 振替（「火曜日課」など）をした日は、その曜日の基本時間割でコマを考える
@@ -4208,13 +4208,15 @@
         return yearlyText.replace(/\n+$/, '') + '\n' + extraLines.join('\n');
       };
       
-      const getCellData = (ds, pid, di) => { 
+      // forSync: Googleカレンダー同期から呼ぶときは、いま開いているタブ（基本時間割など）に関係なく、その日の実際の予定を返す
+      const getCellData = (ds, pid, di, forSync = false) => { 
         const wk=`${ds}-${pid}`; 
         const tk=`${di}-${pid}`; 
-        let base = (activeTab === 'template' ? activeTemplate : getTemplateFor(ds))[tk] || { subject:'', memo:'' }; 
-        if (activeTab === 'template') return base; 
+        const onTemplateTab = activeTab === 'template' && !forSync;
+        let base = (onTemplateTab ? activeTemplate : getTemplateFor(ds))[tk] || { subject:'', memo:'' }; 
+        if (onTemplateTab) return base; 
 
-        const set = getDaySetting(ds, di);
+        const set = getDaySetting(ds, di, weeklySettings, forSync);
         if (isNoClassType(set.type) && pid !== 'event' && pid !== 'diary') {
           base = { subject:'', memo:'' };
         }
@@ -4225,7 +4227,7 @@
           result = { ...ov };
         }
 
-        if (pid === 'event' && activeTab !== 'template') {
+        if (pid === 'event') {
           const [y,m,d] = ds.split('-').map(Number);
           const sy = m < 4 ? y - 1 : y;
           const ye = yearlyData[sy]?.[`${m}-${d}`];
@@ -4241,12 +4243,12 @@
         return result; 
       };
       // そのコマがまとめたコマ（span）の一部なら {from,to} を返す。範囲の全コマがそろっていなければ null
-      const getCellSpan = (ds, pid, di) => {
-        if (activeTab === 'template' || !pid.startsWith('p')) return null;
-        const d = getCellData(ds, pid, di);
+      const getCellSpan = (ds, pid, di, forSync = false) => {
+        if ((activeTab === 'template' && !forSync) || !pid.startsWith('p')) return null;
+        const d = getCellData(ds, pid, di, forSync);
         const pids = getSpanPids(d.span);
         if (!pids.includes(pid)) return null;
-        const ok = pids.every(p => { const x = getCellData(ds, p, di); return x.span && x.span.from === d.span.from && x.span.to === d.span.to && (x.subject || '') === (d.subject || ''); });
+        const ok = pids.every(p => { const x = getCellData(ds, p, di, forSync); return x.span && x.span.from === d.span.from && x.span.to === d.span.to && (x.subject || '') === (d.subject || ''); });
         return ok ? { from: d.span.from, to: d.span.to } : null;
       };
 
